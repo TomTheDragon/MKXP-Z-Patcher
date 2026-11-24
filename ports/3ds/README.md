@@ -492,9 +492,13 @@ Measured in Azahar (original 3DS mode) on Dazed's first map:
 - Screen "extended": Graphics.mkxpz_margin is (screen width - the game's
   width) / 2 - WIDE_INSET, the wide box over the wider screen (boot.rb
   updates the widescreen script's @mkxpz_x after moving the box).
-  Settings "Text size" 100..200% (font_box_scale) and "Text width"
-  100..200% (font_box_sx, FreeType's x size) for the wide box's text
+  Settings "Text size" 50..200% (default 130%, font_box_scale) and "Text
+  width" 50..200% (default 80%, font_box_sx, FreeType's x size) for the wide box's text
   (marked by Bitmap#mkxpz_text_mult).
+- 3D: each eye's picture is presented opaque (the alpha from the vertices,
+  not the scene's, which is below 1 under half-transparent window backs:
+  older content of the eye's target showed through). Test file
+  mkxpz-3dtest: the left eye black.
 - 3D on the console: before each eye's picture is presented, the scene
   texture is flushed out of the GPU's framebuffer cache and the texture
   cache is cleared (gpu.c scene_to_memory); the right eye showed left-eye

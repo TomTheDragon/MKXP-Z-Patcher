@@ -22,8 +22,8 @@ Settings settings = {
 	.stereo = 1,
 	.colors = 0,
 	.wide_text = 1, /* (no longer a setting: always wide, the text in them bigger) */
-	.text_size = 150,
-	.text_width = 100,
+	.text_size = 130,
+	.text_width = 80,
 	.same_sound = 4, /* (Changed's shark: many at once, very loud) */
 };
 
@@ -56,8 +56,8 @@ void settings_load(void)
 		/* (the older wide_screen=0/1 key: not read, its default was on everywhere) */
 		else if (sscanf(line, "colors=%d", &v) == 1) settings.colors = CLAMP(v, 0, 1);
 		else if (sscanf(line, "wide_text=%d", &v) == 1) settings.wide_text = CLAMP(v, 0, 1);
-		else if (sscanf(line, "text_size=%d", &v) == 1) settings.text_size = CLAMP(v, 100, 200);
-		else if (sscanf(line, "text_width=%d", &v) == 1) settings.text_width = CLAMP(v, 100, 200);
+		else if (sscanf(line, "text_size=%d", &v) == 1) settings.text_size = CLAMP(v, 50, 200);
+		else if (sscanf(line, "text_width=%d", &v) == 1) settings.text_width = CLAMP(v, 50, 200);
 		else if (sscanf(line, "same_sound=%d", &v) == 1) settings.same_sound = CLAMP(v, 0, 4);
 	}
 	fclose(f);
@@ -67,10 +67,11 @@ void settings_load(void)
 		settings.frame_skip = skip;
 		settings.same_sound = same;
 	}
-	/* (version 2's text_width meant something else: the new defaults) */
-	if (version < 3) {
-		settings.text_size = 150;
-		settings.text_width = 100;
+	/* (version 2's text_width meant something else; version 3 had other
+	 * defaults (150%, 100%): the new defaults once) */
+	if (version < 4) {
+		settings.text_size = 130;
+		settings.text_width = 80;
 	}
 	/* (no longer settings: 3D with the slider, the speed display and sharp
 	 * window text are always on) */
@@ -82,7 +83,7 @@ static void settings_save(void)
 {
 	/* written only when something changed (a write shows the floppy icon) */
 	char text[1024];
-	int n = snprintf(text, sizeof text, "# MKXP-Z 3DS settings (START in the game)\nversion=3\nmusic_volume=%d\nsound_volume=%d\nbuttons=%d\n"
+	int n = snprintf(text, sizeof text, "# MKXP-Z 3DS settings (START in the game)\nversion=4\nmusic_volume=%d\nsound_volume=%d\nbuttons=%d\n"
 	        "screen=%d\nwide_text=%d\ncolors=%d\nframe_skip=%d\nbottom_log=%d\nlog_file=%d\noverlay=%d\nsharp_text=%d\nsmooth=%d\nbattery=%d\nactivity_icons=%d\ntop_screen=%d\nstereo=%d\nsame_sound=%d\ntext_size=%d\ntext_width=%d\n", settings.music_volume,
 	        settings.sound_volume, settings.buttons, settings.screen, settings.wide_text, settings.colors, settings.frame_skip,
 	        settings.show_speed, settings.log_file, settings.overlay, settings.sharp_text, settings.smooth, settings.battery, settings.activity_icons, settings.wide_screen, settings.stereo, settings.same_sound, settings.text_size, settings.text_width);
@@ -142,7 +143,7 @@ static void show(int sel)
 	else
 		snprintf(v[I_WIDE], 40, "off (400 across)");
 	snprintf(v[I_TEXTS], 40, "%d%% (in text boxes)", settings.text_size);
-	snprintf(v[I_TEXTW], 40, "%d%% (letters wider)", settings.text_width);
+	snprintf(v[I_TEXTW], 40, "%d%% (letters' width)", settings.text_width);
 	snprintf(v[I_SMOOTH], 40, "%s", settings.smooth ? "on (smoother edges)" : "off");
 	snprintf(v[I_BATTERY], 40, "%s", settings.battery ? "on (top left)" : "off");
 	snprintf(v[I_ACTIVITY], 40, "%s", settings.activity_icons ? "on (top right)" : "off");
@@ -210,12 +211,12 @@ int settings_menu(void)
 				settings.wide_screen = settings.wide_screen == 2 ? (dir > 0 ? 1 : 0) : settings.wide_screen == 1 ? (dir > 0 ? 0 : 2) : (dir > 0 ? 2 : 1);
 				gpu_set_wide();
 				break;
-			case I_TEXTS: /* 100..200%, the game's size and bigger */
-				settings.text_size = settings.text_size + dir * 10 > 200 ? 100 : settings.text_size + dir * 10 < 100 ? 200 : settings.text_size + dir * 10;
+			case I_TEXTS: /* 50..200% of the game's size */
+				settings.text_size = settings.text_size + dir * 10 > 200 ? 50 : settings.text_size + dir * 10 < 50 ? 200 : settings.text_size + dir * 10;
 				text_layer_epoch++; /* (the boxes' sharp text drawn again) */
 				break;
-			case I_TEXTW: /* 100..200%: the letters stretched across */
-				settings.text_width = settings.text_width + dir * 10 > 200 ? 100 : settings.text_width + dir * 10 < 100 ? 200 : settings.text_width + dir * 10;
+			case I_TEXTW: /* 50..200%: the letters narrower or wider */
+				settings.text_width = settings.text_width + dir * 10 > 200 ? 50 : settings.text_width + dir * 10 < 50 ? 200 : settings.text_width + dir * 10;
 				text_layer_epoch++;
 				break;
 			case I_SMOOTH: settings.smooth ^= 1; break;

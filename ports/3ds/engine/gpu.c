@@ -1519,11 +1519,10 @@ void gpu_scene_begin(int which)
 
 /* a scene texture onto the top screen, scaled with filtering */
 /* test (a file mkxpz-3dtest in the game's folder): the left eye's picture
- * reddish, to tell the 3D screen's crosstalk (the other eye's picture
- * faintly seen) from a picture left over in an eye */
+ * black, so whatever the right eye still shows is in its own picture (not
+ * the 3D screen's crosstalk) */
 static int test_3d = -1;
-
-static void present_tex(int which, float alpha)
+static bool left_eye_blank(void)
 {
 	if (test_3d < 0) {
 		FILE *f = fopen("mkxpz-3dtest", "r");
@@ -1531,10 +1530,14 @@ static void present_tex(int which, float alpha)
 		if (f)
 			fclose(f);
 	}
+	return test_3d && stereo_on && present_eye == 0;
+}
+
+static void present_tex(int which, float alpha)
+{
 	set_blend(0);
-	static const Color red = { 255, 0, 0, 120 };
-	set_tev(true, test_3d && stereo_on && present_eye == 0 ? &red : NULL, NULL);
-	if (settings.colors && !(test_3d && stereo_on && present_eye == 0)) {
+	set_tev(true, NULL, NULL);
+	if (settings.colors) {
 		/* vivid: 1.2 * c - 0.1 (contrast around the middle) */
 		C3D_TexEnv *e = C3D_GetTexEnv(0);
 		C3D_TexEnvInit(e);
@@ -1553,6 +1556,15 @@ static void present_tex(int which, float alpha)
 		C3D_TexEnvColor(e, abgr(26, 26, 26, 255));
 		tev_last.valid = false;
 	}
+	/* (opaque: the alpha from the vertices (1, or a transition's fade), not
+	 * the scene's, which is below 1 where something half transparent was
+	 * drawn (a window's back): there whatever was in the eye's target before
+	 * showed through; on the console the right eye showed the left eye's
+	 * box frame) */
+	C3D_TexEnv *e0 = C3D_GetTexEnv(0);
+	C3D_TexEnvSrc(e0, C3D_Alpha, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
+	C3D_TexEnvFunc(e0, C3D_Alpha, GPU_REPLACE);
+	tev_last.valid = false;
 	C3D_TexBind(0, &scene_tex[which == 1 && frozen_eyes && present_eye == 1 ? 2 : which]);
 	int pw = game_w + 2 * gpu_margin;
 	float u1 = (float) pw / SCENE_W, v1 = (float) game_h / SCENE_H;
@@ -1745,12 +1757,16 @@ void gpu_present(int frozen_alpha, int brightness)
 	tev_last.valid = false;
 	cur_clip = (Rect) { -1, -1, -1, -1 };
 	cur_blend = -1;
-	if (frozen_alpha < 255) {
-		present_tex(0, 1.0f);
-		draw_text_jobs();
+	if (left_eye_blank()) {
+		/* (test: nothing in the left eye) */
+	} else {
+		if (frozen_alpha < 255) {
+			present_tex(0, 1.0f);
+			draw_text_jobs();
+		}
+		if (frozen_alpha >= 0)
+			present_tex(1, frozen_alpha / 255.0f);
 	}
-	if (frozen_alpha >= 0)
-		present_tex(1, frozen_alpha / 255.0f);
 	/* (frozen: the picture has the brightness it had; while frozen nothing
 	 * on the screen changes, as in RGSS) */
 	if (brightness < 255 && frozen_alpha < 255) {
