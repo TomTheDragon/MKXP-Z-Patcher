@@ -621,6 +621,17 @@ MKXPZ_STOCK_VX = {
   'Game_Interpreter#clear' => 3240232833,
   'Game_Interpreter#cancel_menu_call' => 649769795,
   'RPG::Event#id' => :rpg,
+  'Game_Interpreter#command_121' => 1067955904,
+  'Game_Interpreter#command_122' => 2056121874,
+  'Game_Switches#[]' => 4104011873,
+  'Game_Event#refresh' => 4079431781,
+  'Game_Event#conditions_met?' => 979271045,
+  'Game_SelfSwitches#[]' => 3147546970,
+  'Game_Troop#forcing_battler' => :attr,
+  'Game_Temp#next_scene' => :attr,
+  'Game_Switches#[]=' => 2821950988,
+  'Game_Variables#[]' => 3808194848,
+  'Game_Variables#[]=' => 2243782057,
   'Game_Map#passages' => :attr,
   'RPG::CommonEvent#trigger' => :rpg,
   'RPG::CommonEvent#switch_id' => :rpg,
@@ -654,6 +665,11 @@ MKXPZ_STOCK_VX = {
   'Sprite#src_rect' => :c,
 }
 MKXPZ_FAST_NEEDS_VX = {
+  # (VX's refresh in C: events.c fast_refresh_vx)
+  event: %w[conditions_met?],
+  switches: %w[[]],
+  variables: %w[[]],
+  self_switches: %w[[]],
   sprite: %w[update_bitmap update_src_rect update_balloon x= y= z= opacity= blend_type= bush_depth= visible= src_rect],
   character: %w[screen_x screen_y screen_z object? tile_id character_name character_index pattern direction opacity
                 blend_type bush_depth transparent animation_id balloon_id],
@@ -750,7 +766,15 @@ def mkxpz_fast_setup_interpreter
     Game_Event.send(:alias_method, :mkxpz_slow_update_interpreter, :mkxpz_update_interpreter)
     mkxpz_fast_install_event_interp(Game_Event)
   end
-  mkxpz_log("event interpreter: native (VX#{', parallel events too' if ev})")
+  # switches and variables read / written in C, control switches and
+  # variables (121, 122) in C
+  sw = defined?(Game_Switches) && %i[[] []=].all? { |n| mkxpz_stock?(Game_Switches, n) } ? Game_Switches : nil
+  var = defined?(Game_Variables) && %i[[] []=].all? { |n| mkxpz_stock?(Game_Variables, n) } ? Game_Variables : nil
+  mkxpz_fast_interp_attrs(defined?(Game_Troop) && mkxpz_stock?(Game_Troop, :forcing_battler) ? ($game_troop ? $game_troop.class : Game_Troop) : nil,
+                          defined?(Game_Temp) && mkxpz_stock?(Game_Temp, :next_scene) ? ($game_temp ? $game_temp.class : Game_Temp) : nil)
+  mkxpz_fast_install_gamedata(sw, var, mkxpz_stock?(Game_Interpreter, :command_121),
+                              mkxpz_stock?(Game_Interpreter, :command_122))
+  mkxpz_log("event interpreter: native (VX#{', parallel events too' if ev}#{', switches' if sw}#{', variables' if var})")
 rescue StandardError => e
   mkxpz_log("event interpreter: Ruby (#{e.class}: #{e.message})")
 end
@@ -924,7 +948,30 @@ end
 # Game_Event#refresh in C (events.c), with find_proper_page and
 # conditions_met?, while those and the readers they use are the standard
 # ones (each class is asked again by the engine: mkxpz_fast_ok?)
+# VX's Game_Event#refresh in C (events.c fast_refresh_vx): a parallel event
+# changing a switch every frame refreshes all of the map's events
+def mkxpz_fast_setup_events_vx
+  return unless defined?(RPG::Event::Page::Condition) && defined?(Game_Event) && defined?(Game_Switches) &&
+                defined?(Game_Variables) && defined?(Game_SelfSwitches)
+  readers = {
+    RPG::Event => %w[id pages],
+    RPG::Event::Page => %w[condition],
+    RPG::Event::Page::Condition => %w[switch1_valid switch1_id switch2_valid switch2_id variable_valid variable_id
+                                      variable_value self_switch_valid self_switch_ch item_valid actor_valid],
+  }
+  return unless readers.all? { |k, names| names.all? { |n| MKXPZ_STOCK_VX["#{k}##{n}"] = :rpg; mkxpz_stock?(k, n) } }
+  return mkxpz_log('events: Ruby refresh (not the standard VX one)') unless mkxpz_stock?(Game_Event, :refresh) &&
+                                                                          mkxpz_fast_ok?(Game_Event, :event)
+  return if mkxpz_native?(Game_Event, :refresh, Game_Event)
+  Game_Event.send(:alias_method, :mkxpz_slow_refresh, :refresh)
+  mkxpz_fast_install_events_vx(Game_Event)
+  mkxpz_log('events: native refresh (VX)')
+rescue StandardError => e
+  mkxpz_log("events: Ruby refresh (#{e.class})")
+end
+
 def mkxpz_fast_setup_events
+  return mkxpz_fast_setup_events_vx if $MKXPZ_RGSS == 2
   return if $MKXPZ_RGSS != 3 || MKXPZ_STOCK.empty? || !defined?(RPG::Event::Page::Condition)
   return unless defined?(Game_Event) && defined?(Game_Switches) && defined?(Game_Variables) && defined?(Game_SelfSwitches)
   readers = {
