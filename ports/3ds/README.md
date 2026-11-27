@@ -466,6 +466,19 @@ Measured in Azahar (original 3DS mode) on Dazed's first map:
   a row (the lateness that is still caught up grows with it); 2 by default
   (settings files carry `version=2`; older ones take the new defaults of
   frame skip and "Same sound" (4) once).
+- VX event interpreter (events.c, when the standard methods): update's
+  loop and execute_command in C; conditional branch (111) for switches,
+  variables, self switches, else (411), command_skip; every other command
+  is the game's command_NNN (@params, @indent set first). A parallel
+  event's restart (setup / clear every frame) and command_end for event
+  interpreters natively (the branch hash emptied, not made anew). Also:
+  Game_Picture#update returns at once while nothing moves / tints /
+  turns (VX, VX Ace); screen_z of tile events from $game_map.passages; the
+  autorun common events without $data_common_events.compact. Checked
+  with saves: switches, variables, self switches and event positions
+  after 900 frames identical to the Ruby interpreter
+  (mkxpz-no-fast-interpreter turns it off). Changed-special map 83:
+  6.3 -> 4.9 ms of Ruby per frame.
 - Maps with many events (VX): character sprites far off the screen (their
   size and 64 pixels more) are only placed and hidden; Spriteset_Map's
   sprite loop, Game_CommonEvent#update without a parallel process and

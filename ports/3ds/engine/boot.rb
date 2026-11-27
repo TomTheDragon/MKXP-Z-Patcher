@@ -471,6 +471,10 @@ end
 # Checksums of the standard methods' text (ports/3ds/tools/fast-checksums.rb);
 # :attr an attr_reader/accessor, :c the engine's own.
 MKXPZ_STOCK = {
+  'Game_Picture#update' => 755554211,
+  'Game_Picture#update_move' => 577703350,
+  'Game_Picture#update_tone_change' => 3032513667,
+  'Game_Picture#update_rotate' => 193330750,
   'Sprite_Character#update' => 2558777199,
   'Sprite_Character#update_bitmap' => 4103765253,
   'Sprite_Character#graphic_changed?' => 3797258696,
@@ -604,6 +608,23 @@ MKXPZ_STOCK_VX = {
   'Game_Character#dash?' => 1832952089,
   'Game_Event#on_screen' => 1066362925, # ("Anti Lag VX" by Anaryu)
   'Game_Map#update_events' => 2215309251,
+  'Game_Picture#update' => 2180689606,
+  'Game_Interpreter#update' => 2490467147,
+  'Game_Interpreter#execute_command' => 3778279987,
+  'Game_Interpreter#command_end' => 3264347391,
+  'Game_Interpreter#command_skip' => 1472751341,
+  'Game_Interpreter#command_111' => 702295716,
+  'Game_Interpreter#command_411' => 900151856,
+  'Game_Interpreter#running?' => 304624849,
+  'Game_Map#map_id' => 1343139495,
+  'Game_Interpreter#setup' => 3316581059,
+  'Game_Interpreter#clear' => 3240232833,
+  'Game_Interpreter#cancel_menu_call' => 649769795,
+  'RPG::Event#id' => :rpg,
+  'Game_Map#passages' => :attr,
+  'RPG::CommonEvent#trigger' => :rpg,
+  'RPG::CommonEvent#switch_id' => :rpg,
+  'RPG::CommonEvent#list' => :rpg,
   'Spriteset_Map#update_characters' => 2054994623,
   'Game_CommonEvent#update' => 2487817127,
   'Game_Map#events_xy' => 2651135462,
@@ -636,7 +657,7 @@ MKXPZ_FAST_NEEDS_VX = {
   sprite: %w[update_bitmap update_src_rect update_balloon x= y= z= opacity= blend_type= bush_depth= visible= src_rect],
   character: %w[screen_x screen_y screen_z object? tile_id character_name character_index pattern direction opacity
                 blend_type bush_depth transparent animation_id balloon_id],
-  map: %w[adjust_x adjust_y loop_horizontal? loop_vertical?],
+  map: %w[adjust_x adjust_y loop_horizontal? loop_vertical? passages],
   # (Game_Character#update itself: checked once at setup, Game_Event's own
   # update may be a script's wrapper around the standard one)
   event_update: %w[check_event_trigger_auto update_stop update_self_movement update_animation jumping? moving? dash?],
@@ -706,6 +727,46 @@ end
 # VX's Game_Map#update_events and Game_Interpreter#setup_starting_event in
 # C (events.c): every event's update called directly when it's one of the
 # engine's, the events' @starting read in C
+# Game_Picture#update (VX's, VX Ace's standard): 20 pictures every frame,
+# nearly always with nothing moving, changing its tone or turning: that
+# checked in C (events.c), the rest in Ruby
+# VX's Game_Interpreter#update and execute_command in C (events.c), when the
+# standard ones; the commands themselves stay the game's (command_NNN)
+def mkxpz_fast_setup_interpreter
+  return unless $MKXPZ_RGSS == 2 && defined?(Game_Interpreter) && defined?(Game_Map)
+  return if mkxpz_native?(Game_Interpreter, :update, Game_Interpreter)
+  names = %i[update execute_command command_end command_skip command_111 command_411 running?]
+  unless names.all? { |n| mkxpz_stock?(Game_Interpreter, n) } && mkxpz_stock?(Game_Map, :map_id)
+    return mkxpz_log('event interpreter: Ruby (not the standard VX one)')
+  end
+  Game_Interpreter.send(:alias_method, :mkxpz_slow_interp_update, :update)
+  map_class = $game_map ? $game_map.class : Game_Map
+  mkxpz_fast_install_interp(Game_Interpreter, map_class)
+  # a parallel event's restart (setup every frame) too
+  ev = defined?(Game_Event) && Game_Event.method_defined?(:mkxpz_update_interpreter) &&
+       %i[setup clear cancel_menu_call].all? { |n| mkxpz_stock?(Game_Interpreter, n) } &&
+       defined?(RPG::Event) && mkxpz_stock?(RPG::Event, :id)
+  if ev
+    Game_Event.send(:alias_method, :mkxpz_slow_update_interpreter, :mkxpz_update_interpreter)
+    mkxpz_fast_install_event_interp(Game_Event)
+  end
+  mkxpz_log("event interpreter: native (VX#{', parallel events too' if ev})")
+rescue StandardError => e
+  mkxpz_log("event interpreter: Ruby (#{e.class}: #{e.message})")
+end
+
+def mkxpz_fast_setup_pictures
+  return unless defined?(Game_Picture) && $MKXPZ_RGSS >= 2
+  names = $MKXPZ_RGSS == 3 ? %i[update update_move update_tone_change update_rotate] : %i[update]
+  return unless names.all? { |n| mkxpz_stock?(Game_Picture, n) }
+  return if mkxpz_native?(Game_Picture, :update, Game_Picture)
+  Game_Picture.send(:alias_method, :mkxpz_slow_picture_update, :update)
+  mkxpz_fast_install_picture(Game_Picture)
+  mkxpz_log('pictures: native idle check')
+rescue StandardError => e
+  mkxpz_log("pictures: Ruby (#{e.class}: #{e.message})")
+end
+
 def mkxpz_fast_setup_vx_map_loops
   return unless defined?(Game_Map) && defined?(Game_Interpreter) && defined?(Game_Temp) && defined?(Game_Event)
   kind = 0
@@ -737,6 +798,11 @@ def mkxpz_fast_setup_vx_map_loops
     end
   end
   temp = $game_temp ? $game_temp.class : Game_Temp
+  # the autorun common events looked up in C too (the standard code copied
+  # the list with compact every frame)
+  if ss && defined?(RPG::CommonEvent) && %i[trigger switch_id list].all? { |m| mkxpz_stock?(RPG::CommonEvent, m) }
+    mkxpz_fast_vx_autorun(true)
+  end
   # common events without a parallel process skipped in C; events_xy
   # (all events, every time: the cat boss in Changed-special asks it often)
   ce = um && defined?(Game_CommonEvent) && mkxpz_stock?(Game_CommonEvent, :update) ? Game_CommonEvent : nil
@@ -1375,6 +1441,8 @@ def mkxpz_prepare
   mkxpz_used_saves_setup
   mkxpz_save_screen_setup
   mkxpz_fast_setup unless File.exist?('mkxpz-no-fast')
+  mkxpz_fast_setup_pictures unless File.exist?('mkxpz-no-fast')
+  mkxpz_fast_setup_interpreter unless File.exist?('mkxpz-no-fast') || File.exist?('mkxpz-no-fast-interpreter')
   mkxpz_fast_setup_events unless File.exist?('mkxpz-no-fast') || File.exist?('mkxpz-no-fast-events')
   mkxpz_wide_setup
   mkxpz_save_probe_setup

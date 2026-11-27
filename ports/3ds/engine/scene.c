@@ -1037,7 +1037,7 @@ static VALUE fast_update(VALUE self)
  * @margin_x). An animation playing or to start, or a balloon to start: the
  * whole Ruby update (mkxpz_slow_update). Changed has 269 events on a map,
  * each one's sprite updated every frame. */
-static ID iv_margin_x, iv_margin_y, cv_animations, id_screen_x, id_screen_y, id_screen_z;
+static ID iv_margin_x, iv_margin_y, cv_animations, id_screen_x, id_screen_y, id_screen_z, iv_passages;
 static VALUE animations_cv;
 static int animations_frame = -1;
 
@@ -1147,10 +1147,18 @@ static VALUE fast_update_vx(VALUE self)
 		s->el.z = 60;
 	else if (FIXNUM_P(prio) && FIXNUM_P(ctile) && FIX2LONG(ctile) <= 0)
 		s->el.z = 100;
-	else
-	{
-		rb_funcall(self, rb_intern("z="), 1, rb_funcall(chr, id_screen_z, 0)); /* (a tile: passages) */
-		mkxpz_ivars(self, &me);
+	else {
+		/* a tile: 160 with the passage flag [☆] (0x10), else 40 (the
+		 * standard screen_z, from $game_map.passages) */
+		VALUE pas = IV(gm, iv_passages);
+		long t = FIXNUM_P(ctile) ? FIX2LONG(ctile) : -1;
+		Table *tb = !RB_SPECIAL_CONST_P(pas) && CLASS_OF(pas) == cTable ? table_get(pas) : NULL;
+		if (tb && t > 0 && t < (long) tb->xs * (tb->ys > 0 ? tb->ys : 1) * (tb->zs > 0 ? tb->zs : 1)) {
+			s->el.z = (tb->data[t] & 0x10) ? 160 : 40;
+		} else {
+			rb_funcall(self, rb_intern("z="), 1, rb_funcall(chr, id_screen_z, 0));
+			mkxpz_ivars(self, &me);
+		}
 	}
 	/* opacity, blend_type, bush_depth */
 	VALUE op = IV(chr, iv_opacity), bl = IV(chr, iv_blend_type), bu = IV(chr, iv_bush_depth);
@@ -1414,7 +1422,7 @@ void init_fast(void)
 	I(iv_blend_type, "@blend_type"); I(iv_bush_depth, "@bush_depth"); I(iv_transparent, "@transparent");
 	I(iv_animation_id, "@animation_id"); I(iv_balloon_id, "@balloon_id"); I(iv_jump_peak, "@jump_peak");
 	I(iv_jump_count, "@jump_count"); I(iv_display_x, "@display_x"); I(iv_display_y, "@display_y");
-	I(iv_map, "@map"); I(iv_width, "@width"); I(iv_height, "@height"); I(iv_scroll_type, "@scroll_type");
+	I(iv_map, "@map"); I(iv_passages, "@passages"); I(iv_width, "@width"); I(iv_height, "@height"); I(iv_scroll_type, "@scroll_type");
 	I(cv_ani_checker, "@@ani_checker"); I(cv_ani_spr_checker, "@@ani_spr_checker");
 	I(iv_margin_x, "@margin_x"); I(iv_margin_y, "@margin_y"); I(cv_animations, "@@animations");
 	I(id_screen_x, "screen_x"); I(id_screen_y, "screen_y"); I(id_screen_z, "screen_z");

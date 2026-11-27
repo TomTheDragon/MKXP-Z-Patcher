@@ -378,6 +378,8 @@ static VALUE fast_install_vx_map_more(VALUE self, VALUE common_class, VALUE map_
 static ID id_slow_setup_starting, id_setup_starting_rest, id_start_event, iv_need_refresh, iv_starting,
 	gv_game_temp, iv_common_event_id, id_refresh;
 static VALUE starting_map_class, starting_temp_class, starting_event_class;
+static bool autorun_native;
+static ID gv_data_common_events, gv_game_switches, iv_ce_trigger, iv_ce_switch_id, iv_ce_list, id_aref, id_setup;
 
 static VALUE fast_setup_starting_event(VALUE self)
 {
@@ -402,7 +404,309 @@ static VALUE fast_setup_starting_event(VALUE self)
 			return rb_funcall(self, id_start_event, 1, e); /* clear_starting; setup(event.list, event.id) */
 	}
 	RB_GC_GUARD(list);
-	return rb_funcall(self, id_setup_starting_rest, 0);
+	if (!autorun_native)
+		return rb_funcall(self, id_setup_starting_rest, 0);
+	/* the autorun common events (trigger 1) whose switch is on: the first
+	 * one set up (the standard code made $data_common_events.compact for it
+	 * every frame) */
+	VALUE ces = mkxpz_gvar(gv_data_common_events);
+	if (!RB_TYPE_P(ces, T_ARRAY))
+		return rb_funcall(self, id_setup_starting_rest, 0);
+	for (long i = 0; i < RARRAY_LEN(ces); i++) {
+		VALUE c = RARRAY_AREF(ces, i);
+		if (NIL_P(c))
+			continue;
+		if (RB_SPECIAL_CONST_P(c) || RB_BUILTIN_TYPE(c) != T_OBJECT)
+			return rb_funcall(self, id_setup_starting_rest, 0);
+		if (IV(c, iv_ce_trigger) != INT2FIX(1))
+			continue;
+		VALUE sw = rb_funcall(mkxpz_gvar(gv_game_switches), id_aref, 1, IV(c, iv_ce_switch_id));
+		if (sw == Qtrue)
+			return rb_funcall(self, id_setup, 1, IV(c, iv_ce_list));
+	}
+	RB_GC_GUARD(ces);
+	return Qnil;
+}
+
+static VALUE fast_vx_autorun(VALUE self, VALUE on)
+{
+	(void) self;
+	autorun_native = RTEST(on);
+	return on;
+}
+
+/* --- Game_Interpreter#update (VX's standard): the loop and the command
+ * dispatch (execute_command) in C; the conditional branch (111) for
+ * switches, variables and self switches, else (411) and the branch's skip
+ * too; every other command is the game's own command_NNN, called as the
+ * standard dispatch does (@params and @indent set first). The parallel
+ * events of a busy map ran ~40 commands a frame through Ruby. */
+static ID iv_i_map_id, iv_i_event_id, iv_i_child, iv_i_message_waiting, iv_i_moving_character, iv_i_wait_count,
+	iv_i_list, iv_i_main, iv_i_index, iv_i_params, iv_i_indent, iv_i_branch, iv_i_original_event_id,
+	iv_c_code, iv_c_indent, iv_c_parameters, iv_gm_map_id, gv_game_troop, gv_game_variables,
+	gv_game_self_switches, id_forcing_battler, id_next_scene, id_move_route_forcing, id_update_i,
+	id_setup_starting, id_command_end, id_command_111, id_slow_interp_update;
+static VALUE interp_class, interp_map_class;
+static ID iv_interp_of_event;
+static bool interp_setup_native; /* (the standard setup / clear / command_end) */
+static ID command_ids[1000];
+/* the codes the standard execute_command calls a method for (others:
+ * true) */
+static const short command_codes[] = { 101, 102, 402, 403, 103, 111, 411, 112, 413, 113, 115, 117, 118, 119, 121, 122,
+	123, 124, 125, 126, 127, 128, 129, 132, 133, 134, 135, 136, 201, 202, 203, 204, 205, 206, 211, 212, 213, 214, 221,
+	222, 223, 224, 225, 230, 231, 232, 233, 234, 235, 236, 241, 242, 245, 246, 249, 250, 251, 301, 601, 602, 603, 302,
+	303, 311, 312, 313, 314, 315, 316, 317, 318, 319, 320, 321, 322, 323, 331, 332, 333, 334, 335, 336, 337, 339, 340,
+	351, 352, 353, 354, 355 };
+
+/* (the standard command_skip: past the lines indented deeper; nil) */
+static VALUE interp_skip(VALUE self, VALUE list, long indent)
+{
+	VALUE iv = IV(self, iv_i_index);
+	if (!FIXNUM_P(iv))
+		return rb_funcall(self, rb_intern("command_skip"), 0);
+	long i = FIX2LONG(iv), n = RARRAY_LEN(list);
+	for (;;) {
+		if (i + 1 >= n)
+			break;
+		VALUE c = RARRAY_AREF(list, i + 1), ci = RB_SPECIAL_CONST_P(c) ? Qnil : IV(c, iv_c_indent);
+		if (!FIXNUM_P(ci))
+			return rb_funcall(self, rb_intern("command_skip"), 0);
+		if (FIX2LONG(ci) <= indent)
+			break;
+		i++;
+	}
+	IVSET(self, iv_i_index, LONG2FIX(i));
+	return Qnil;
+}
+
+/* the conditional branch for switches (0), variables (1), self switches
+ * (2); Qundef: another kind (the game's command_111) */
+static VALUE interp_condition(VALUE self, VALUE p)
+{
+	if (!RB_TYPE_P(p, T_ARRAY) || RARRAY_LEN(p) < 3)
+		return Qundef;
+	VALUE kind = RARRAY_AREF(p, 0);
+	if (kind == INT2FIX(0)) {
+		VALUE v = rb_funcall(mkxpz_gvar(gv_game_switches), id_aref, 1, RARRAY_AREF(p, 1));
+		return rb_equal(v, RARRAY_AREF(p, 2) == INT2FIX(0) ? Qtrue : Qfalse) ? Qtrue : Qfalse;
+	}
+	if (kind == INT2FIX(1) && RARRAY_LEN(p) >= 5) {
+		VALUE gv = mkxpz_gvar(gv_game_variables);
+		VALUE a = rb_funcall(gv, id_aref, 1, RARRAY_AREF(p, 1));
+		VALUE b = RARRAY_AREF(p, 2) == INT2FIX(0) ? RARRAY_AREF(p, 3) : rb_funcall(gv, id_aref, 1, RARRAY_AREF(p, 3));
+		VALUE op = RARRAY_AREF(p, 4);
+		if (FIXNUM_P(a) && FIXNUM_P(b) && FIXNUM_P(op)) {
+			long x = FIX2LONG(a), y = FIX2LONG(b);
+			switch (FIX2LONG(op)) {
+			case 0: return x == y ? Qtrue : Qfalse;
+			case 1: return x >= y ? Qtrue : Qfalse;
+			case 2: return x <= y ? Qtrue : Qfalse;
+			case 3: return x > y ? Qtrue : Qfalse;
+			case 4: return x < y ? Qtrue : Qfalse;
+			case 5: return x != y ? Qtrue : Qfalse;
+			default: return Qfalse;
+			}
+		}
+		return Qundef;
+	}
+	if (kind == INT2FIX(2)) {
+		VALUE oe = IV(self, iv_i_original_event_id);
+		if (!FIXNUM_P(oe))
+			return Qundef;
+		if (FIX2LONG(oe) <= 0)
+			return Qfalse;
+		VALUE key = rb_ary_new_from_args(3, IV(self, iv_i_map_id), oe, RARRAY_AREF(p, 1));
+		VALUE v = rb_funcall(mkxpz_gvar(gv_game_self_switches), id_aref, 1, key);
+		return (RARRAY_AREF(p, 2) == INT2FIX(0)) == (v == Qtrue) ? Qtrue : Qfalse;
+	}
+	return Qundef;
+}
+
+/* the standard execute_command; its result (false: stop for this frame) */
+static VALUE interp_execute(VALUE self)
+{
+	VALUE list = IV(self, iv_i_list), iv = IV(self, iv_i_index);
+	if (!RB_TYPE_P(list, T_ARRAY) || !FIXNUM_P(iv))
+		return rb_funcall(self, rb_intern("execute_command"), 0);
+	long index = FIX2LONG(iv), n = RARRAY_LEN(list);
+	if (index >= n - 1) {
+		/* (the standard command_end: @list nil; the main interpreter also
+		 * unlocks its event: that in Ruby) */
+		if (interp_setup_native && !RTEST(IV(self, iv_i_main)))
+			IVSET(self, iv_i_list, Qnil);
+		else
+			rb_funcall(self, id_command_end, 0);
+		return Qtrue;
+	}
+	VALUE c = RARRAY_AREF(list, index);
+	if (RB_SPECIAL_CONST_P(c))
+		return rb_funcall(self, rb_intern("execute_command"), 0);
+	VALUE code = IV(c, iv_c_code), indent = IV(c, iv_c_indent), params = IV(c, iv_c_parameters);
+	IVSET(self, iv_i_params, params);
+	IVSET(self, iv_i_indent, indent);
+	if (!FIXNUM_P(code) || !FIXNUM_P(indent))
+		return Qtrue; /* (the standard case: no method for it) */
+	long k = FIX2LONG(code);
+	if (k == 111) {
+		VALUE r = interp_condition(self, params);
+		if (r == Qundef)
+			return rb_funcall(self, id_command_111, 0);
+		VALUE br = IV(self, iv_i_branch);
+		if (!RB_TYPE_P(br, T_HASH))
+			return rb_funcall(self, id_command_111, 0);
+		if (r == Qtrue) {
+			rb_hash_delete(br, indent); /* (stored and deleted again) */
+			return Qtrue;
+		}
+		rb_hash_aset(br, indent, Qfalse);
+		return interp_skip(self, list, FIX2LONG(indent));
+	}
+	if (k == 411) {
+		VALUE br = IV(self, iv_i_branch);
+		if (!RB_TYPE_P(br, T_HASH))
+			return rb_funcall(self, rb_intern("command_411"), 0);
+		if (rb_hash_lookup2(br, indent, Qundef) == Qfalse) {
+			rb_hash_delete(br, indent);
+			return Qtrue;
+		}
+		return interp_skip(self, list, FIX2LONG(indent));
+	}
+	if (k < 0 || k >= 1000 || !command_ids[k])
+		return Qtrue;
+	return rb_funcall(self, command_ids[k], 0);
+}
+
+static VALUE fast_interp_update(VALUE self)
+{
+	VALUE gm = mkxpz_gvar(gv_game_map);
+	if (RB_SPECIAL_CONST_P(gm) || CLASS_OF(gm) != interp_map_class)
+		return rb_funcall(self, id_slow_interp_update, 0);
+	for (;;) {
+		if (!rb_equal(IV(gm, iv_gm_map_id), IV(self, iv_i_map_id)))
+			IVSET(self, iv_i_event_id, INT2FIX(0));
+		VALUE child = IV(self, iv_i_child);
+		if (!NIL_P(child)) {
+			rb_funcall(child, id_update_i, 0);
+			if (RTEST(rb_funcall(child, rb_intern("running?"), 0)))
+				return Qnil;
+			IVSET(self, iv_i_child, Qnil);
+		}
+		if (RTEST(IV(self, iv_i_message_waiting)))
+			return Qnil;
+		VALUE mc = IV(self, iv_i_moving_character);
+		if (!NIL_P(mc)) {
+			if (RTEST(rb_funcall(mc, id_move_route_forcing, 0)))
+				return Qnil;
+			IVSET(self, iv_i_moving_character, Qnil);
+		}
+		VALUE wc = IV(self, iv_i_wait_count);
+		if (FIXNUM_P(wc) && FIX2LONG(wc) > 0) {
+			IVSET(self, iv_i_wait_count, LONG2FIX(FIX2LONG(wc) - 1));
+			return Qnil;
+		} else if (!FIXNUM_P(wc) && RTEST(rb_funcall(wc, '>', 1, INT2FIX(0)))) {
+			IVSET(self, iv_i_wait_count, rb_funcall(wc, '-', 1, INT2FIX(1)));
+			return Qnil;
+		}
+		if (!NIL_P(rb_funcall(mkxpz_gvar(gv_game_troop), id_forcing_battler, 0)))
+			return Qnil;
+		if (!NIL_P(rb_funcall(mkxpz_gvar(gv_game_temp), id_next_scene, 0)))
+			return Qnil;
+		if (NIL_P(IV(self, iv_i_list))) {
+			if (RTEST(IV(self, iv_i_main)))
+				rb_funcall(self, id_setup_starting, 0);
+			if (NIL_P(IV(self, iv_i_list)))
+				return Qnil;
+		}
+		if (interp_execute(self) == Qfalse)
+			return Qnil;
+		VALUE i = IV(self, iv_i_index);
+		IVSET(self, iv_i_index, FIXNUM_P(i) ? LONG2FIX(FIX2LONG(i) + 1) : rb_funcall(i, '+', 1, INT2FIX(1)));
+	}
+}
+
+/* the standard setup (and clear) for an event's interpreter (not the main
+ * one: its cancel_menu_call does something); the branch hash emptied, not
+ * made anew (a parallel event restarts every frame) */
+static ID iv_ev_list, iv_ev_event, iv_rpg_id;
+
+static void interp_setup(VALUE it, VALUE list, VALUE event_id)
+{
+	VALUE br = IV(it, iv_i_branch);
+	if (RB_TYPE_P(br, T_HASH) && !RB_OBJ_FROZEN(br))
+		rb_hash_clear(br);
+	else
+		IVSET(it, iv_i_branch, rb_hash_new());
+	IVSET(it, iv_i_message_waiting, Qfalse);
+	IVSET(it, iv_i_moving_character, Qnil);
+	IVSET(it, iv_i_wait_count, INT2FIX(0));
+	IVSET(it, iv_i_child, Qnil);
+	IVSET(it, iv_i_map_id, IV(mkxpz_gvar(gv_game_map), iv_gm_map_id));
+	IVSET(it, iv_i_original_event_id, event_id);
+	IVSET(it, iv_i_event_id, event_id);
+	IVSET(it, iv_i_list, list);
+	IVSET(it, iv_i_index, INT2FIX(0));
+}
+
+/* Game_Event#mkxpz_update_interpreter (boot.rb's, for a parallel event):
+ * set up again unless running, then the interpreter's update */
+static VALUE fast_event_interpreter(VALUE self)
+{
+	VALUE it = IV(self, iv_interp_of_event);
+	VALUE gm = mkxpz_gvar(gv_game_map);
+	if (RB_SPECIAL_CONST_P(it) || CLASS_OF(it) != interp_class || RTEST(IV(it, iv_i_main)) ||
+	    RB_SPECIAL_CONST_P(gm) || CLASS_OF(gm) != interp_map_class)
+		return rb_funcall(self, rb_intern("mkxpz_slow_update_interpreter"), 0);
+	if (NIL_P(IV(it, iv_i_list))) {
+		VALUE ev = IV(self, iv_ev_event);
+		if (RB_SPECIAL_CONST_P(ev))
+			return rb_funcall(self, rb_intern("mkxpz_slow_update_interpreter"), 0);
+		interp_setup(it, IV(self, iv_ev_list), IV(ev, iv_rpg_id));
+	}
+	return fast_interp_update(it);
+}
+
+static VALUE fast_install_event_interp(VALUE self, VALUE event_class)
+{
+	(void) self;
+	interp_setup_native = true;
+	rb_define_method(event_class, "mkxpz_update_interpreter", fast_event_interpreter, 0);
+	return Qtrue;
+}
+
+static VALUE fast_install_interp(VALUE self, VALUE klass, VALUE map_class)
+{
+	(void) self;
+	interp_class = klass;
+	interp_map_class = map_class;
+	rb_gc_register_mark_object(klass);
+	rb_gc_register_mark_object(map_class);
+	for (size_t i = 0; i < sizeof command_codes / sizeof *command_codes; i++) {
+		char name[16];
+		snprintf(name, sizeof name, "command_%d", command_codes[i]);
+		command_ids[command_codes[i]] = rb_intern(name);
+	}
+	rb_define_method(klass, "update", fast_interp_update, 0);
+	return Qtrue;
+}
+
+/* Game_Picture#update (VX, VX Ace standard): nothing to do while it doesn't
+ * move, change its tone or turn (nearly always); else the game's update */
+static ID iv_pic_duration, iv_pic_tone_duration, iv_pic_rotate_speed, id_slow_picture_update;
+
+static VALUE fast_picture_update(VALUE self)
+{
+	VALUE r = IV(self, iv_pic_rotate_speed);
+	if (IV(self, iv_pic_duration) == INT2FIX(0) && IV(self, iv_pic_tone_duration) == INT2FIX(0) &&
+	    (r == INT2FIX(0) || (RB_FLOAT_TYPE_P(r) && RFLOAT_VALUE(r) == 0.0)))
+		return Qnil;
+	return rb_funcall(self, id_slow_picture_update, 0);
+}
+
+static VALUE fast_install_picture(VALUE self, VALUE klass)
+{
+	(void) self;
+	rb_define_method(klass, "update", fast_picture_update, 0);
+	return Qtrue;
 }
 
 static VALUE fast_install_vx_map_loops(VALUE self, VALUE map_class, VALUE interp_class, VALUE temp_class,
@@ -478,6 +782,27 @@ void init_events(void)
 	I(iv_common_event_id, "@common_event_id"); I(id_refresh, "refresh");
 	rb_define_global_function("mkxpz_fast_install_vx_map_loops", fast_install_vx_map_loops, 5);
 	rb_define_global_function("mkxpz_fast_install_vx_map_more", fast_install_vx_map_more, 3);
+	rb_define_global_function("mkxpz_fast_vx_autorun", fast_vx_autorun, 1);
+	rb_define_global_function("mkxpz_fast_install_picture", fast_install_picture, 1);
+	rb_define_global_function("mkxpz_fast_install_interp", fast_install_interp, 2);
+	rb_define_global_function("mkxpz_fast_install_event_interp", fast_install_event_interp, 1);
+	I(iv_interp_of_event, "@interpreter"); I(iv_ev_list, "@list"); I(iv_ev_event, "@event"); I(iv_rpg_id, "@id");
+	I(iv_i_map_id, "@map_id"); I(iv_i_event_id, "@event_id"); I(iv_i_child, "@child_interpreter");
+	I(iv_i_message_waiting, "@message_waiting"); I(iv_i_moving_character, "@moving_character");
+	I(iv_i_wait_count, "@wait_count"); I(iv_i_list, "@list"); I(iv_i_main, "@main"); I(iv_i_index, "@index");
+	I(iv_i_params, "@params"); I(iv_i_indent, "@indent"); I(iv_i_branch, "@branch");
+	I(iv_i_original_event_id, "@original_event_id"); I(iv_c_code, "@code"); I(iv_c_indent, "@indent");
+	I(iv_c_parameters, "@parameters"); I(iv_gm_map_id, "@map_id"); I(gv_game_troop, "$game_troop");
+	I(gv_game_variables, "$game_variables"); I(gv_game_self_switches, "$game_self_switches");
+	I(id_forcing_battler, "forcing_battler"); I(id_next_scene, "next_scene");
+	I(id_move_route_forcing, "move_route_forcing"); I(id_update_i, "update");
+	I(id_setup_starting, "setup_starting_event"); I(id_command_end, "command_end");
+	I(id_command_111, "command_111"); I(id_slow_interp_update, "mkxpz_slow_interp_update");
+	I(gv_data_common_events, "$data_common_events"); I(gv_game_switches, "$game_switches");
+	I(iv_ce_trigger, "@trigger"); I(iv_ce_switch_id, "@switch_id"); I(iv_ce_list, "@list");
+	I(id_aref, "[]"); I(id_setup, "setup");
+	I(iv_pic_duration, "@duration"); I(iv_pic_tone_duration, "@tone_duration");
+	I(iv_pic_rotate_speed, "@rotate_speed"); I(id_slow_picture_update, "mkxpz_slow_picture_update");
 	I(iv_interpreter, "@interpreter"); I(id_slow_events_xy, "mkxpz_slow_events_xy"); I(id_pos_q, "pos?");
 	I(iv_x, "@x"); I(iv_y, "@y");
 #undef I
