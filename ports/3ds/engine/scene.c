@@ -1051,14 +1051,48 @@ static bool adjust_vx(VALUE v, VALUE disp, VALUE margin, bool loop, VALUE size, 
 	return true;
 }
 
+/* what every sprite of a frame shares: $game_map and its class check, its
+ * map's scroll type and size, the margins (read again when $game_map or
+ * its @map changes, or in another frame); the last classes that passed
+ * fast_ok */
+static struct {
+	unsigned frame;
+	VALUE gm, map, st, width, height, margin_x, margin_y;
+	bool gm_ok;
+	VALUE sprite_class, chr_class;
+} vxc;
+
 static VALUE fast_update_vx(VALUE self)
 {
 	IvSet me;
 	mkxpz_ivars(self, &me);
 	VALUE chr = IVS(&me, iv_character);
 	VALUE gm = mkxpz_gvar(id_game_map);
-	if (!fast_ok(CLASS_OF(self), 0) || !fast_ok(CLASS_OF(chr), 1) || !fast_ok(CLASS_OF(gm), 2))
+	if (vxc.frame != graphics_frame() || vxc.gm != gm || RB_SPECIAL_CONST_P(gm) || IV(gm, iv_map) != vxc.map) {
+		vxc.frame = graphics_frame();
+		vxc.gm = gm;
+		vxc.gm_ok = !RB_SPECIAL_CONST_P(gm) && fast_ok(CLASS_OF(gm), 2);
+		vxc.map = vxc.gm_ok ? IV(gm, iv_map) : Qnil;
+		vxc.st = RB_TYPE_P(vxc.map, T_OBJECT) ? IV(vxc.map, iv_scroll_type) : Qnil;
+		vxc.width = RB_TYPE_P(vxc.map, T_OBJECT) ? IV(vxc.map, iv_width) : Qnil;
+		vxc.height = RB_TYPE_P(vxc.map, T_OBJECT) ? IV(vxc.map, iv_height) : Qnil;
+		vxc.margin_x = vxc.gm_ok ? IV(gm, iv_margin_x) : Qnil;
+		vxc.margin_y = vxc.gm_ok ? IV(gm, iv_margin_y) : Qnil;
+	}
+	if (!vxc.gm_ok)
 		return rb_funcall(self, id_slow_update, 0);
+	if (CLASS_OF(self) != vxc.sprite_class) {
+		if (!fast_ok(CLASS_OF(self), 0))
+			return rb_funcall(self, id_slow_update, 0);
+		vxc.sprite_class = CLASS_OF(self);
+	}
+	if (RB_SPECIAL_CONST_P(chr))
+		return rb_funcall(self, id_slow_update, 0);
+	if (CLASS_OF(chr) != vxc.chr_class) {
+		if (!fast_ok(CLASS_OF(chr), 1))
+			return rb_funcall(self, id_slow_update, 0);
+		vxc.chr_class = CLASS_OF(chr);
+	}
 	VALUE aid = IV(chr, iv_animation_id), bid = IV(chr, iv_balloon_id);
 	if (!NIL_P(IVS(&me, iv_animation)) || !FIXNUM_P(aid) || FIX2LONG(aid) != 0 || !FIXNUM_P(bid) ||
 	    FIX2LONG(bid) != 0)
@@ -1086,17 +1120,16 @@ static VALUE fast_update_vx(VALUE self)
 	Sprite *s = sprite_get(self);
 	s->visible = !RTEST(IV(chr, iv_transparent));
 	/* screen_x, screen_y, screen_z */
-	VALUE map = IV(gm, iv_map);
 	VALUE ctile = IV(chr, iv_tile_id), name = IV(chr, iv_character_name), prio = IV(chr, iv_priority_type);
 	VALUE peak = IV(chr, iv_jump_peak), count = IV(chr, iv_jump_count);
 	long long ax, ay;
 	bool sx_set = false;
-	VALUE st = RB_TYPE_P(map, T_OBJECT) ? IV(map, iv_scroll_type) : Qnil;
+	VALUE st = vxc.st;
 	if (FIXNUM_P(st) && FIXNUM_P(ctile) && RB_TYPE_P(name, T_STRING) && FIXNUM_P(peak) && FIXNUM_P(count) &&
-	    adjust_vx(IV(chr, iv_real_x), IV(gm, iv_display_x), IV(gm, iv_margin_x),
-	              FIX2LONG(st) == 2 || FIX2LONG(st) == 3, IV(map, iv_width), &ax) &&
-	    adjust_vx(IV(chr, iv_real_y), IV(gm, iv_display_y), IV(gm, iv_margin_y),
-	              FIX2LONG(st) == 1 || FIX2LONG(st) == 3, IV(map, iv_height), &ay)) {
+	    adjust_vx(IV(chr, iv_real_x), IV(gm, iv_display_x), vxc.margin_x,
+	              FIX2LONG(st) == 2 || FIX2LONG(st) == 3, vxc.width, &ax) &&
+	    adjust_vx(IV(chr, iv_real_y), IV(gm, iv_display_y), vxc.margin_y,
+	              FIX2LONG(st) == 1 || FIX2LONG(st) == 3, vxc.height, &ay)) {
 		bool object = FIX2LONG(ctile) > 0 || (RSTRING_LEN(name) > 0 && RSTRING_PTR(name)[0] == '!');
 		long long p = FIX2LONG(peak), c = FIX2LONG(count), n = c >= p ? c - p : p - c;
 		s->x = (int) CLAMP(floor_div(ax + 8007, 8) - 1000 + 16, -999999, 999999);

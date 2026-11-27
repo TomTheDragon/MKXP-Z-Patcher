@@ -361,7 +361,19 @@ void mkxpz_ivars(VALUE obj, IvSet *set);
 VALUE mkxpz_ivar_from(IvSet *set, ID id, IvCache *c);
 #define IVS(set, id) ({ static IvCache ivs_c_; mkxpz_ivar_from((set), (id), &ivs_c_); })
 VALUE mkxpz_frame_class_name(VALUE frame, bool *singleton);
-#define IV(obj, id) ({ static IvCache iv_c_; mkxpz_ivar((obj), (id), &iv_c_); })
+/* (the common case inline: a plain object of the cached class; else the
+ * function, which also fills the cache) */
+static inline VALUE mkxpz_ivar_fast(VALUE obj, ID id, IvCache *c)
+{
+	if (!RB_SPECIAL_CONST_P(obj) && RB_BUILTIN_TYPE(obj) == T_OBJECT && RBASIC(obj)->klass == c->klass) {
+		if (c->index >= ROBJECT_NUMIV(obj))
+			return Qnil;
+		VALUE v = ROBJECT_IVPTR(obj)[c->index];
+		return v == Qundef ? Qnil : v;
+	}
+	return mkxpz_ivar(obj, id, c);
+}
+#define IV(obj, id) ({ static IvCache iv_c_; mkxpz_ivar_fast((obj), (id), &iv_c_); })
 /* setting one the same way (the slot cached; else rb_ivar_set) */
 void mkxpz_ivar_set(VALUE obj, ID id, VALUE val, IvCache *c);
 #define IVSET(obj, id, val) ({ static IvCache iv_s_; mkxpz_ivar_set((obj), (id), (val), &iv_s_); })
