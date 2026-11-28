@@ -597,6 +597,50 @@ static bool variable_checked(long id)
 	return var_used[id >> 3] & (1 << (id & 7));
 }
 
+/* VX Ace's standard Game_Switches / Game_Variables / Game_SelfSwitches #[]=:
+ * stored, then on_change (the map's refresh) only when the value changed
+ * (for a variable: one the map's pages check); the game's on_change, which
+ * boot.rb made sure is the standard one */
+static ID id_on_change, id_slow_aset;
+
+static VALUE ace_array_set(VALUE self, VALUE id, VALUE val, bool variable)
+{
+	VALUE d = IV(self, iv_gd_data);
+	if (!RB_TYPE_P(d, T_ARRAY) || RB_OBJ_FROZEN(d) || !FIXNUM_P(id) || FIX2LONG(id) < 0)
+		return rb_funcall(self, id_slow_aset, 2, id, val);
+	VALUE old = rb_ary_entry(d, FIX2LONG(id));
+	rb_ary_store(d, FIX2LONG(id), val);
+	if (old != val && (!variable || variable_checked(FIX2LONG(id))))
+		rb_funcall(self, id_on_change, 0);
+	return val;
+}
+static VALUE ace_switch_set(VALUE self, VALUE id, VALUE val) { return ace_array_set(self, id, val, false); }
+static VALUE ace_variable_set(VALUE self, VALUE id, VALUE val) { return ace_array_set(self, id, val, true); }
+
+static VALUE ace_self_switch_set(VALUE self, VALUE key, VALUE val)
+{
+	VALUE d = IV(self, iv_gd_data);
+	if (!RB_TYPE_P(d, T_HASH) || RB_OBJ_FROZEN(d))
+		return rb_funcall(self, id_slow_aset, 2, key, val);
+	VALUE old = rb_hash_lookup2(d, key, Qundef);
+	rb_hash_aset(d, key, val);
+	if (old != val)
+		rb_funcall(self, id_on_change, 0);
+	return val;
+}
+
+static VALUE fast_install_ace_gamedata(VALUE self, VALUE sw, VALUE var, VALUE ss)
+{
+	(void) self;
+	if (RTEST(sw))
+		rb_define_method(sw, "[]=", ace_switch_set, 2);
+	if (RTEST(var))
+		rb_define_method(var, "[]=", ace_variable_set, 2);
+	if (RTEST(ss))
+		rb_define_method(ss, "[]=", ace_self_switch_set, 2);
+	return Qtrue;
+}
+
 /* the standard command_122 (control variables) for a constant, another
  * variable or a random number; Qundef: the game's */
 static VALUE interp_variables(VALUE self, VALUE p)
@@ -1060,6 +1104,8 @@ void init_events(void)
 	rb_define_global_function("mkxpz_fast_install_picture", fast_install_picture, 1);
 	rb_define_global_function("mkxpz_fast_install_interp", fast_install_interp, 2);
 	rb_define_global_function("mkxpz_interp_stats", interp_stats, 0);
+	rb_define_global_function("mkxpz_fast_install_ace_gamedata", fast_install_ace_gamedata, 3);
+	I(id_on_change, "on_change"); I(id_slow_aset, "mkxpz_slow_aset");
 	rb_define_global_function("mkxpz_fast_interp_attrs", fast_interp_attrs, 2);
 	I(iv_forcing_battler, "@forcing_battler"); I(iv_next_scene, "@next_scene");
 	I(iv_cond_pages, "@pages"); I(iv_cond_condition, "@condition"); I(iv_cond_valid, "@variable_valid");

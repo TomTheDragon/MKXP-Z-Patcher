@@ -471,6 +471,12 @@ end
 # Checksums of the standard methods' text (ports/3ds/tools/fast-checksums.rb);
 # :attr an attr_reader/accessor, :c the engine's own.
 MKXPZ_STOCK = {
+  'Game_Switches#[]=' => 4281532668,
+  'Game_Switches#on_change' => 2602970665,
+  'Game_Variables#[]=' => 2498734196,
+  'Game_Variables#on_change' => 2602970665,
+  'Game_SelfSwitches#[]=' => 750326008,
+  'Game_SelfSwitches#on_change' => 2602970665,
   'Game_Picture#update' => 755554211,
   'Game_Picture#update_move' => 577703350,
   'Game_Picture#update_tone_change' => 3032513667,
@@ -968,6 +974,24 @@ def mkxpz_fast_setup_events_vx
   mkxpz_log('events: native refresh (VX)')
 rescue StandardError => e
   mkxpz_log("events: Ruby refresh (#{e.class})")
+end
+
+# VX Ace's switches, variables, self switches: []= in C (events.c), the
+# map refreshed (on_change) only after a real change; when []= and
+# on_change are the standard ones
+def mkxpz_fast_setup_gamedata_ace
+  return unless $MKXPZ_RGSS == 3
+  klasses = [defined?(Game_Switches) && Game_Switches, defined?(Game_Variables) && Game_Variables,
+             defined?(Game_SelfSwitches) && Game_SelfSwitches].map do |k|
+    next nil unless k && mkxpz_stock?(k, :[]=) && mkxpz_stock?(k, :on_change) && !mkxpz_native?(k, :[]=, k)
+    k.send(:alias_method, :mkxpz_slow_aset, :[]=)
+    k
+  end
+  return if klasses.compact.empty?
+  mkxpz_fast_install_ace_gamedata(*klasses)
+  mkxpz_log("switches, variables, self switches: native set (#{klasses.compact.join(', ')})")
+rescue StandardError => e
+  mkxpz_log("switches: Ruby (#{e.class}: #{e.message})")
 end
 
 def mkxpz_fast_setup_events
@@ -1490,6 +1514,7 @@ def mkxpz_prepare
   mkxpz_fast_setup unless File.exist?('mkxpz-no-fast')
   mkxpz_fast_setup_pictures unless File.exist?('mkxpz-no-fast')
   mkxpz_fast_setup_interpreter unless File.exist?('mkxpz-no-fast') || File.exist?('mkxpz-no-fast-interpreter')
+  mkxpz_fast_setup_gamedata_ace unless File.exist?('mkxpz-no-fast')
   mkxpz_fast_setup_events unless File.exist?('mkxpz-no-fast') || File.exist?('mkxpz-no-fast-events')
   mkxpz_wide_setup
   mkxpz_save_probe_setup
