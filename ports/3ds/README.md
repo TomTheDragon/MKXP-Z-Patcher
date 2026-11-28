@@ -479,6 +479,13 @@ Measured in Azahar (original 3DS mode) on Dazed's first map:
   after 900 frames identical to the Ruby interpreter
   (mkxpz-no-fast-interpreter turns it off). Changed-special map 83:
   6.3 -> 4.9 ms of Ruby per frame.
+- VX moving events: the native event update does update_move too
+  (standard one; jumping still Ruby). Game_Character#moving? / jumping?,
+  Game_Interpreter#get_character, Game_Event#start in C (standard ones;
+  $mkxpz_native_stock lets mkxpz_stock? accept the engine's replacements).
+  Note: one IV() site caches one variable's slot per class, so never
+  IV(obj, cond ? a : b) (that read @x's slot for @y: caught by the state
+  test). mkxpz-no-move / mkxpz-no-small switch these off.
 - Fewer map refreshes: a parallel event setting a switch or variable every
   frame made the whole map's events check their pages every frame. VX:
   control switches / variables (121, 122) in C set need_refresh only on a

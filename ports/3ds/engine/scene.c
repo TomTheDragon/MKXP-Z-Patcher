@@ -1352,7 +1352,15 @@ static VALUE fast_event_update(VALUE self)
  * script run in Ruby. Installed under each name that holds VX's standard
  * Game_Event#update (Changed's "Anti Lag VX" calls it as
  * pre_antilag_update). */
-static ID iv_wait_count;
+static ID iv_wait_count, iv_walk_anime, id_update_bush_depth;
+static bool move_native; /* (the standard update_move: moving events too) */
+
+static VALUE fast_event_move_vx(VALUE self, VALUE on)
+{
+	(void) self;
+	move_native = RTEST(on);
+	return on;
+}
 
 static VALUE fast_event_update_vx(VALUE self)
 {
@@ -1364,16 +1372,36 @@ static VALUE fast_event_update_vx(VALUE self)
 	VALUE ms = IV(self, iv_move_speed), sc = IV(self, iv_stop_count), wc = IV(self, iv_wait_count);
 	Num ac;
 	if (!FIXNUM_P(jc) || FIX2LONG(jc) > 0 || !FIXNUM_P(rx) || !FIXNUM_P(ry) || !FIXNUM_P(x) || !FIXNUM_P(y) ||
-	    FIX2LONG(rx) != FIX2LONG(x) * 256 || FIX2LONG(ry) != FIX2LONG(y) * 256 || !FIXNUM_P(pat) ||
-	    !FIXNUM_P(opat) || !FIXNUM_P(ms) || !FIXNUM_P(sc) || !FIXNUM_P(wc) || !num_of(IV(self, iv_anime_count), &ac))
+	    !FIXNUM_P(pat) || !FIXNUM_P(opat) || !FIXNUM_P(ms) || !FIXNUM_P(sc) || !FIXNUM_P(wc) ||
+	    !num_of(IV(self, iv_anime_count), &ac))
 		return rb_funcall(self, id_slow_event_update, 0);
-	/* update_stop */
-	if (RTEST(IV(self, iv_step_anime)))
-		IVSET(self, iv_anime_count, num_value(num_addi(ac, 1)));
-	else if (FIX2LONG(pat) != FIX2LONG(opat))
-		IVSET(self, iv_anime_count, DBL2NUM(num_d(ac) + 1.5));
-	if (!RTEST(IV(self, iv_locked)))
-		IVSET(self, iv_stop_count, LONG2NUM(FIX2LONG(sc) + 1));
+	long tx = FIX2LONG(x) * 256, ty = FIX2LONG(y) * 256, rxv = FIX2LONG(rx), ryv = FIX2LONG(ry);
+	if (rxv != tx || ryv != ty) {
+		/* moving: the standard update_move (dash? is false for events) */
+		if (!move_native || FIX2LONG(ms) < 0 || FIX2LONG(ms) > 20)
+			return rb_funcall(self, id_slow_event_update, 0);
+		long d = 1L << FIX2LONG(ms);
+		if (tx < rxv) rxv = rxv - d > tx ? rxv - d : tx;
+		if (tx > rxv) rxv = rxv + d < tx ? rxv + d : tx;
+		if (ty < ryv) ryv = ryv - d > ty ? ryv - d : ty;
+		if (ty > ryv) ryv = ryv + d < ty ? ryv + d : ty;
+		IVSET(self, iv_real_x, LONG2FIX(rxv));
+		IVSET(self, iv_real_y, LONG2FIX(ryv));
+		if (rxv == tx && ryv == ty)
+			rb_funcall(self, id_update_bush_depth, 0);
+		if (RTEST(IV(self, iv_walk_anime)))
+			IVSET(self, iv_anime_count, DBL2NUM(num_d(ac) + 1.5));
+		else if (RTEST(IV(self, iv_step_anime)))
+			IVSET(self, iv_anime_count, num_value(num_addi(ac, 1)));
+	} else {
+		/* update_stop */
+		if (RTEST(IV(self, iv_step_anime)))
+			IVSET(self, iv_anime_count, num_value(num_addi(ac, 1)));
+		else if (FIX2LONG(pat) != FIX2LONG(opat))
+			IVSET(self, iv_anime_count, DBL2NUM(num_d(ac) + 1.5));
+		if (!RTEST(IV(self, iv_locked)))
+			IVSET(self, iv_stop_count, LONG2NUM(FIX2LONG(sc) + 1));
+	}
 	/* wait, custom route, or update_self_movement */
 	if (FIX2LONG(wc) > 0) {
 		IVSET(self, iv_wait_count, LONG2NUM(FIX2LONG(wc) - 1));
@@ -1470,6 +1498,8 @@ void init_fast(void)
 #undef I
 	rb_define_global_function("mkxpz_fast_install", fast_install, 1);
 	rb_define_global_function("mkxpz_fast_install_vx", fast_install_vx, 2);
+	rb_define_global_function("mkxpz_fast_event_move_vx", fast_event_move_vx, 1);
+	iv_walk_anime = rb_intern("@walk_anime"); id_update_bush_depth = rb_intern("update_bush_depth");
 	rb_define_global_function("mkxpz_fast_install_event_update_vx", fast_install_event_update_vx, 2);
 	iv_wait_count = rb_intern("@wait_count");
 	rb_define_global_function("mkxpz_fast_install_event_update", fast_install_event_update, 1);

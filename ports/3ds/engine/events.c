@@ -408,6 +408,9 @@ static VALUE starting_map_class, starting_temp_class, starting_event_class;
 static bool autorun_native;
 static ID gv_data_common_events, gv_game_switches, iv_ce_trigger, iv_ce_switch_id, iv_ce_list, id_aref, id_setup;
 
+/* (below: x, y, direction read directly when the standard readers) */
+static bool chr_attrs_native;
+static ID iv_ch_x, iv_ch_y, iv_ch_direction;
 /* (below: $game_switches / $game_variables read in C) */
 static VALUE switches_class, variables_class;
 static VALUE gd_get(VALUE obj, VALUE cls, VALUE id, VALUE dflt);
@@ -677,7 +680,13 @@ static VALUE interp_variables(VALUE self, VALUE p)
 		static const char *const what[] = { "x", "y", "direction", "screen_x", "screen_y" };
 		long w = FIX2LONG(RARRAY_AREF(p, 5));
 		VALUE ch = rb_funcall(self, rb_intern("get_character"), 1, RARRAY_AREF(p, 4));
-		value = w >= 0 && w < 5 && !NIL_P(ch) ? rb_funcall(ch, rb_intern(what[w]), 0) : INT2FIX(0);
+		if (w < 0 || w >= 5 || NIL_P(ch))
+			value = INT2FIX(0);
+		else if (w <= 2 && chr_attrs_native && RB_TYPE_P(ch, T_OBJECT))
+			/* (the standard readers; one IV() per variable: each caches its slot) */
+			value = w == 0 ? IV(ch, iv_ch_x) : w == 1 ? IV(ch, iv_ch_y) : IV(ch, iv_ch_direction);
+		else
+			value = rb_funcall(ch, rb_intern(what[w]), 0);
 		break;
 	}
 	case 7: {
@@ -976,6 +985,79 @@ static VALUE fast_interp_attrs(VALUE self, VALUE troop, VALUE temp)
 	return Qtrue;
 }
 
+/* --- small standard VX methods called very often (each only when the
+ * standard one; anything unusual: the game's, kept as mkxpz_slow_*) */
+static ID iv_ch_real_x, iv_ch_real_y, iv_ch_x, iv_ch_y, iv_ch_jump_count, iv_ch_direction, iv_ev_starting,
+	iv_ev_trigger, iv_gm_interpreter, gv_game_player, id_lock, id_running_q;
+static bool chr_attrs_native; /* (x, y, direction: the standard readers) */
+
+static VALUE c_moving(VALUE self)
+{
+	VALUE rx = IV(self, iv_ch_real_x), ry = IV(self, iv_ch_real_y), x = IV(self, iv_ch_x), y = IV(self, iv_ch_y);
+	if (!FIXNUM_P(rx) || !FIXNUM_P(ry) || !FIXNUM_P(x) || !FIXNUM_P(y))
+		return rb_funcall(self, rb_intern("mkxpz_slow_moving"), 0);
+	return FIX2LONG(rx) != FIX2LONG(x) * 256 || FIX2LONG(ry) != FIX2LONG(y) * 256 ? Qtrue : Qfalse;
+}
+
+static VALUE c_jumping(VALUE self)
+{
+	VALUE jc = IV(self, iv_ch_jump_count);
+	if (!FIXNUM_P(jc))
+		return rb_funcall(self, rb_intern("mkxpz_slow_jumping"), 0);
+	return FIX2LONG(jc) > 0 ? Qtrue : Qfalse;
+}
+
+/* Game_Interpreter#get_character: -1 the player, 0 this event, else that
+ * event of the map (nil without events) */
+static VALUE c_get_character(VALUE self, VALUE param)
+{
+	VALUE gm = mkxpz_gvar(gv_game_map);
+	if (!FIXNUM_P(param) || RB_SPECIAL_CONST_P(gm) || CLASS_OF(gm) != interp_map_class)
+		return rb_funcall(self, rb_intern("mkxpz_slow_get_character"), 1, param);
+	if (param == INT2FIX(-1))
+		return mkxpz_gvar(gv_game_player);
+	VALUE evs = IV(gm, iv_events);
+	if (NIL_P(evs))
+		return Qnil;
+	if (!RB_TYPE_P(evs, T_HASH))
+		return rb_funcall(self, rb_intern("mkxpz_slow_get_character"), 1, param);
+	return rb_hash_aref(evs, param == INT2FIX(0) ? IV(self, iv_i_event_id) : param);
+}
+
+/* Game_Event#start */
+static VALUE c_event_start(VALUE self)
+{
+	VALUE list = IV(self, iv_ev_list), tr = IV(self, iv_ev_trigger), gm = mkxpz_gvar(gv_game_map);
+	if (!RB_TYPE_P(list, T_ARRAY) || !FIXNUM_P(tr) || RB_SPECIAL_CONST_P(gm) || CLASS_OF(gm) != interp_map_class)
+		return rb_funcall(self, rb_intern("mkxpz_slow_start"), 0);
+	if (RARRAY_LEN(list) <= 1)
+		return Qnil;
+	IVSET(self, iv_ev_starting, Qtrue);
+	if (FIX2LONG(tr) < 3)
+		rb_funcall(self, id_lock, 0);
+	VALUE it = IV(gm, iv_gm_interpreter);
+	bool running = !RB_SPECIAL_CONST_P(it) && CLASS_OF(it) == interp_class ? !NIL_P(IV(it, iv_i_list))
+	                                                                       : RTEST(rb_funcall(it, id_running_q, 0));
+	if (!running)
+		rb_funcall(it, id_setup_starting, 0);
+	return Qnil;
+}
+
+static VALUE fast_install_small_vx(VALUE self, VALUE chr, VALUE interp, VALUE event, VALUE attrs)
+{
+	(void) self;
+	if (RTEST(chr)) {
+		rb_define_method(chr, "moving?", c_moving, 0);
+		rb_define_method(chr, "jumping?", c_jumping, 0);
+	}
+	if (RTEST(interp))
+		rb_define_method(interp, "get_character", c_get_character, 1);
+	if (RTEST(event))
+		rb_define_method(event, "start", c_event_start, 0);
+	chr_attrs_native = RTEST(attrs);
+	return Qtrue;
+}
+
 /* (tests: the commands the native interpreter ran, by code, since the last
  * call) */
 static VALUE interp_stats(VALUE self)
@@ -1104,6 +1186,11 @@ void init_events(void)
 	rb_define_global_function("mkxpz_fast_install_picture", fast_install_picture, 1);
 	rb_define_global_function("mkxpz_fast_install_interp", fast_install_interp, 2);
 	rb_define_global_function("mkxpz_interp_stats", interp_stats, 0);
+	rb_define_global_function("mkxpz_fast_install_small_vx", fast_install_small_vx, 4);
+	I(iv_ch_real_x, "@real_x"); I(iv_ch_real_y, "@real_y"); I(iv_ch_x, "@x"); I(iv_ch_y, "@y");
+	I(iv_ch_jump_count, "@jump_count"); I(iv_ch_direction, "@direction"); I(iv_ev_starting, "@starting");
+	I(iv_ev_trigger, "@trigger"); I(iv_gm_interpreter, "@interpreter"); I(gv_game_player, "$game_player");
+	I(id_lock, "lock"); I(id_running_q, "running?");
 	rb_define_global_function("mkxpz_fast_install_ace_gamedata", fast_install_ace_gamedata, 3);
 	I(id_on_change, "on_change"); I(id_slow_aset, "mkxpz_slow_aset");
 	rb_define_global_function("mkxpz_fast_interp_attrs", fast_interp_attrs, 2);

@@ -563,8 +563,12 @@ MKXPZ_FAST_NEEDS = {
   map: %w[adjust_x adjust_y loop_horizontal? loop_vertical? screen_tile_x screen_tile_y width height],
 }
 
+# (standard methods the engine replaced with native ones count as standard)
+$mkxpz_native_stock ||= {}
+
 def mkxpz_stock?(klass, name)
   m = klass.instance_method(name)
+  return true if $mkxpz_native_stock[[m.owner, name.to_sym]] && m.source_location.nil?
   exp = mkxpz_stock_table["#{m.owner}##{m.original_name}"] or return false
   file, line = m.source_location
   return file.nil? if exp == :c
@@ -606,6 +610,12 @@ MKXPZ_STOCK_VX = {
   'Game_Event#update' => 1817010945,
   'Game_Event#check_event_trigger_auto' => 1741691701,
   'Game_Character#update' => 4099721432,
+  'Game_Character#update_move' => 1961308896,
+  'Game_Event#start' => 3311355265,
+  'Game_Interpreter#get_character' => 1518307860,
+  'Game_Map#interpreter' => :attr,
+  'Game_Character#x' => :attr,
+  'Game_Character#y' => :attr,
   'Game_Character#update_stop' => 2946147759,
   'Game_Character#update_self_movement' => 792687214,
   'Game_Character#update_animation' => 1040953005,
@@ -781,6 +791,22 @@ def mkxpz_fast_setup_interpreter
   mkxpz_fast_install_gamedata(sw, var, mkxpz_stock?(Game_Interpreter, :command_121),
                               mkxpz_stock?(Game_Interpreter, :command_122))
   mkxpz_log("event interpreter: native (VX#{', parallel events too' if ev}#{', switches' if sw}#{', variables' if var})")
+  # small methods called very often: Game_Character#moving? / jumping?,
+  # get_character, Game_Event#start
+  small = !File.exist?('mkxpz-no-small')
+  chr = small && defined?(Game_Character) && %i[moving? jumping?].all? { |n| mkxpz_stock?(Game_Character, n) } ? Game_Character : nil
+  gc = small && mkxpz_stock?(Game_Interpreter, :get_character) && mkxpz_stock?(Game_Map, :events) ? Game_Interpreter : nil
+  st = small && defined?(Game_Event) && mkxpz_stock?(Game_Event, :start) && mkxpz_stock?(Game_Map, :interpreter) &&
+       mkxpz_stock?(Game_Interpreter, :running?) ? Game_Event : nil
+  attrs = small && %i[x y direction].all? { |n| mkxpz_stock?(Game_Character, n) }
+  if chr
+    Game_Character.send(:alias_method, :mkxpz_slow_moving, :moving?)
+    Game_Character.send(:alias_method, :mkxpz_slow_jumping, :jumping?)
+    $mkxpz_native_stock[[Game_Character, :moving?]] = $mkxpz_native_stock[[Game_Character, :jumping?]] = true
+  end
+  Game_Interpreter.send(:alias_method, :mkxpz_slow_get_character, :get_character) if gc
+  Game_Event.send(:alias_method, :mkxpz_slow_start, :start) if st
+  mkxpz_fast_install_small_vx(chr, gc, st, attrs)
 rescue StandardError => e
   mkxpz_log("event interpreter: Ruby (#{e.class}: #{e.message})")
 end
@@ -932,6 +958,8 @@ def mkxpz_fast_setup_event_update_vx
     end
   end
   names.each { |n| mkxpz_fast_install_event_update_vx(Game_Event, n.to_s) }
+  # moving events too (not jumping ones), with the standard update_move
+  mkxpz_fast_event_move_vx(mkxpz_stock?(Game_Character, :update_move) && !File.exist?('mkxpz-no-move'))
   $mkxpz_event_update_names = names
   $mkxpz_event_update_native = 2 if names.include?(:update)
   mkxpz_log("events: native update (VX: #{names.join(', ')})")
