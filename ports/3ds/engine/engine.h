@@ -157,6 +157,10 @@ bool px_in_arena(const void *p);
 void mem_init(void);
 void mem_tell_ruby(void); /* (at safe points: may run Ruby's garbage collector) */
 size_t mem_arena_free(void);
+size_t mem_largest_free(void);
+extern unsigned mkxpz_malloc_retries; /* (ruby-compat: malloc tried again) */
+extern size_t mem_big_bytes; /* (malloc blocks in the arena, memory.c) */
+extern unsigned mem_big_n;
 bool mem_release(size_t need, bool in_arena); /* bitmap.c */
 extern unsigned mem_px_maps;
 extern size_t mem_px_bytes;

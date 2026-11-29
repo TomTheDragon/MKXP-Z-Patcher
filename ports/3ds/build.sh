@@ -62,7 +62,7 @@ arm-none-eabi-gcc $CF -include mkxpz-3ds-compat.h -I"$R/.ext/include/arm-eabi" -
 arm-none-eabi-gcc $CF -c "$C/compat.c" -o "$T/compat.o"
 arm-none-eabi-gcc $CF -c "$C/pipe.c" -o "$T/pipe.o"
 EXTS=$(cd "$R" && find ext enc -name '*.a' ! -name extinit.a ! -name encinit.a | sed "s|^|$R/|")
-arm-none-eabi-gcc -specs=3dsx.specs $ARCH -Wl,--gc-sections -Wl,--wrap=fcntl -Wl,--wrap=select -o "$T/rbtest.elf" \
+arm-none-eabi-gcc -specs=3dsx.specs $ARCH -Wl,--gc-sections -Wl,--wrap=fcntl -Wl,--wrap=select -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=free -Wl,--wrap=malloc_usable_size -o "$T/rbtest.elf" \
     "$T/main.o" "$T/compat.o" "$T/pipe.o" "$R/ext/extinit.o" "$R/enc/encinit.o" \
     -Wl,--start-group "$R/libruby-static.a" $EXTS -Wl,--end-group \
     -L"$DEVKITPRO/libctru/lib" -L"$DEVKITPRO/portlibs/3ds/lib" -lz -lm -lctru
@@ -111,7 +111,7 @@ for f in main types bitmap font scene window graphics input gpu tilemap audio se
         -c "$HERE/engine/$f.c" -o "$E/$f.o"
     OBJS="$OBJS $E/$f.o"
 done
-arm-none-eabi-gcc -specs=3dsx.specs $ARCH -Wl,--gc-sections -Wl,--wrap=fcntl -Wl,--wrap=select -o "$E/mkxpz.elf" \
+arm-none-eabi-gcc -specs=3dsx.specs $ARCH -Wl,--gc-sections -Wl,--wrap=fcntl -Wl,--wrap=select -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=memalign -Wl,--wrap=free -Wl,--wrap=malloc_usable_size -o "$E/mkxpz.elf" \
     $OBJS "$T/compat.o" "$T/pipe.o" "$R/ext/extinit.o" "$R/enc/encinit.o" \
     -Wl,--start-group "$R/libruby-static.a" $EXTS -Wl,--end-group \
     -L"$DEVKITPRO/libctru/lib" -L"$DEVKITPRO/portlibs/3ds/lib" -lfreetype -lbz2 -lpng16 -ltheoradec -lvorbisidec -logg -lmpg123 -llz4 -lz -lm -lcitro3d -lctru

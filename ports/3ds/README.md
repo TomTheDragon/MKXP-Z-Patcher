@@ -325,6 +325,34 @@ Measured in Azahar (original 3DS mode) on Dazed's first map:
   maps: ~4 MB instead of ~10 MB. Three 1536x1024 sheets on screen in one
   frame need more textures than graphics memory holds (one or two fit).
 
+- NoMemoryError loading Changed's 650 KB shark boss save a second time
+  (load, reset, load; original 3DS memory: file mkxpz-lowmem), with 9 MB
+  free. Three things (2026-11-29):
+  1. newlib's malloc (dlmalloc 2.6, _mallocr.c) skips bin groups its
+     "binblocks" bitmap marks empty; a request that finds nothing in a
+     group clears the bit after checking only the bins below its own, not
+     the ones it searched, so bigger chunks there become invisible until a
+     chunk lands in an empty bin of the group. Everything from ~128 KB
+     shares the last group. ruby-compat/compat.c wraps malloc, calloc,
+     realloc, memalign (build.sh --wrap): on failure all bits are set
+     (__malloc_av_[1], under __malloc_lock) and it tries again. Seen in
+     practice: after a few resets the tilemap's vertex realloc (232 KB,
+     every 15 frames) failed each time without it (map parts not drawn).
+  2. After a reset the heap is really cut up (5 MB free in 200 pieces, the
+     biggest 227 KB). Still nothing after step 1: blocks of 64 KB and more
+     from the pixel arena (memory.c mkxpz_big_alloc: top end, main thread
+     only, size kept 32 bytes in front, so they sit BIG_HEAD bytes after a
+     GRAIN boundary while pixel buffers and stacks start on one); free,
+     realloc (moves them back into the heap) and malloc_usable_size (Ruby's
+     gc.c uses it) are wrapped too. The log line shows "malloc retries"
+     and "big blocks".
+  3. The marshal.c patch read the rest of a save file in one piece (670
+     KB): on NoMemoryError it now reads from the file in small pieces after
+     all (rb_protect, other errors raised as before).
+  Graphics.mkxpz_mem (tests): [big blocks, retries, heap free, malloc's
+  free, biggest block (probed: that probing itself triggers 1.), untaken
+  heap, arena free] in KB.
+
 - Native events: Game_Event#refresh with find_proper_page and
   conditions_met? (events.c) and Game_Event#update for events standing still
   (scene.c: animation and stop counters, the three update_stop,

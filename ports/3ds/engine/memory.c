@@ -76,6 +76,18 @@ void mem_init(void)
 	         (unsigned long) (heap_free() / 1024));
 }
 
+/* (tests) the largest block malloc could hand out now: tried by halving */
+size_t mem_largest_free(void)
+{
+	size_t lo = 0, hi = heap_free();
+	while (hi - lo > 16 * 1024) {
+		size_t mid = lo + (hi - lo) / 2;
+		void *p = malloc(mid);
+		if (p) { free(p); lo = mid; } else hi = mid;
+	}
+	return lo;
+}
+
 size_t mem_arena_free(void)
 {
 	size_t n = 0;
@@ -87,6 +99,20 @@ size_t mem_arena_free(void)
 static bool in_arena(const void *p)
 {
 	return arena && (const char *) p >= arena && (const char *) p < arena + arena_size;
+}
+
+/* (pixel buffers and fiber stacks start at a multiple of GRAIN, malloc's
+ * big blocks BIG_HEAD bytes after one: px_alloc's fallback malloc can give
+ * one of those) */
+#define BIG_HEAD 32 /* (keeps malloc's 32-byte alignment) */
+static bool in_arena_raw(const void *p)
+{
+	return in_arena(p) && !((u32) p & (GRAIN - 1));
+}
+
+static bool in_arena_big(const void *p)
+{
+	return in_arena(p) && ((u32) p & (GRAIN - 1)) == BIG_HEAD;
 }
 
 static void *arena_take(size_t bytes)
@@ -194,13 +220,60 @@ void px_free(void *p, size_t bytes)
 	if (!p)
 		return;
 	untold -= (long) bytes;
-	if (in_arena(p))
+	if (in_arena_raw(p))
 		arena_give(p, bytes);
 	else
 		free(p);
 }
 
 bool px_in_arena(const void *p) { return p && in_arena(p); }
+
+/* Big blocks for malloc (ruby-compat's malloc wrapper), when the normal heap
+ * has none that big: it gets cut up, and after a reset in Changed the save
+ * needed a 512 KB table while the biggest free block was 227 KB (5 MB free
+ * in 200 pieces; "NoMemoryError" on an original 3DS). From the arena's top
+ * end like the fiber stacks, letting go of images if needed; only on the
+ * main thread (the arena has no lock). The size is kept in front. */
+size_t mem_big_bytes;
+unsigned mem_big_n;
+
+void *mkxpz_big_alloc(size_t n)
+{
+	static bool busy; /* (malloc inside letting go of images: not again) */
+	if (!arena || busy || threadGetCurrent() != NULL)
+		return NULL;
+	busy = true;
+	size_t bytes = n + BIG_HEAD;
+	void *p = arena_take_high(bytes);
+	for (int tries = 0; !p && tries < 256 && mem_release(bytes, true); tries++)
+		p = arena_take_high(bytes);
+	busy = false;
+	if (!p)
+		return NULL;
+	*(size_t *) p = n;
+	mem_big_bytes += ROUND(bytes);
+	mem_big_n++;
+	return (char *) p + BIG_HEAD;
+}
+
+/* (free: false when not one of these) */
+bool mkxpz_big_free(void *q)
+{
+	if (!q || !in_arena_big(q))
+		return false;
+	char *p = (char *) q - BIG_HEAD;
+	size_t bytes = *(size_t *) p + BIG_HEAD;
+	mem_big_bytes -= ROUND(bytes);
+	mem_big_n--;
+	arena_give(p, bytes);
+	return true;
+}
+
+/* (0: not one of these) */
+size_t mkxpz_big_size(void *q)
+{
+	return q && in_arena_big(q) ? *(size_t *) ((char *) q - BIG_HEAD) : 0;
+}
 
 /* Ruby's fiber stacks (ruby-compat's mmap; each ~196 KB, event scripts and
  * message boxes run in fibers): from the arena too. In the heap they once
@@ -219,7 +292,7 @@ void *mkxpz_stack_alloc(size_t bytes)
 
 bool mkxpz_stack_free(void *p, size_t bytes)
 {
-	if (!p || !in_arena(p))
+	if (!p || !in_arena_raw(p))
 		return false;
 	mem_stack_bytes -= ROUND(bytes);
 	arena_give(p, bytes);

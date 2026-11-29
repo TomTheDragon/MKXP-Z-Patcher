@@ -370,13 +370,13 @@ static VALUE g_update(VALUE self)
 	} else if (t_frames == 60) {
 		unsigned used_n;
 		snprintf(speed_line, sizeof speed_line, "ms: ruby %.1f (gc %.1f, %u runs), draw %.1f, wait %.1f, other %.1f, skipped %d, "
-		         "free %lu/%lu KB, freed tex %u, used %u KB in %u, dropped %u (+%u after upload), reloaded %u, images %u (%lu KB, fiber stacks %lu KB), stack %u KB, new bitmaps %u, loading bars %u, no texture %u/%u/%u (later/memory/pixels), evicted %u, cmd splits %u", ms(t_script) / 60,
+		         "free %lu/%lu KB, freed tex %u, used %u KB in %u, dropped %u (+%u after upload), reloaded %u, images %u (%lu KB, fiber stacks %lu KB), stack %u KB, new bitmaps %u, loading bars %u, no texture %u/%u/%u (later/memory/pixels), evicted %u, cmd splits %u, malloc retries %u, big blocks %u (%lu KB)", ms(t_script) / 60,
 		         (double) (gc_now - gc_last) / 60, (unsigned) (gc_runs - gc_runs_last), ms(t_draw) / 60, ms(t_begin) / 60,
 		         (ms(t_compose) - ms(t_draw) - ms(t_begin)) / 60, t_skipped,
 		         (unsigned long) (linearSpaceFree() / 1024), (unsigned long) (heap_free() / 1024), gpu_evictions,
 		         gpu_used_kb(&used_n), used_n, bitmap_drops, bitmap_released, bitmap_reloads, mem_px_maps, (unsigned long) (mem_px_bytes / 1024), (unsigned long) (mem_stack_bytes / 1024), stack_used_kb(),
 		         bitmaps_created - bitmaps_last, gpu_loading_frames, gpu_null_pending, gpu_null_alloc, gpu_null_px,
-		         gpu_evictions, gpu_cmd_splits);
+		         gpu_evictions, gpu_cmd_splits, mkxpz_malloc_retries, mem_big_n, (unsigned long) (mem_big_bytes / 1024));
 		bitmaps_last = bitmaps_created;
 		gc_last = gc_now;
 		gc_runs_last = gc_runs;
@@ -651,8 +651,33 @@ static VALUE g_preload_begin(VALUE self) { gpu_preload_begin(); return Qnil; }
 /* (boot.rb: while the game's scripts load, until the first picture) */
 static VALUE g_startup(VALUE self, VALUE frac) { if (!first_frame_done) gpu_startup_progress((float) NUM2DBL(frac)); return Qnil; }
 
+/* (tests) Graphics.mkxpz_mem: [heap free, malloc's free blocks, the largest
+ * of them, untaken heap, image arena free] in KB */
+static VALUE g_mem(VALUE self)
+{
+	(void) self;
+	extern char *fake_heap_end;
+	char *top = sbrk(0);
+	struct mallinfo mi = mallinfo();
+	return rb_ary_new_from_args(7, UINT2NUM(mem_big_n), UINT2NUM(mkxpz_malloc_retries), ULONG2NUM(heap_free() / 1024), ULONG2NUM(mi.fordblks / 1024),
+	                            ULONG2NUM(mem_largest_free() / 1024),
+	                            ULONG2NUM((fake_heap_end > top ? fake_heap_end - top : 0) / 1024),
+	                            ULONG2NUM(mem_arena_free() / 1024));
+}
+
+static VALUE g_try_malloc(VALUE self, VALUE n)
+{
+	(void) self;
+	void *p = malloc(NUM2ULONG(n));
+	VALUE r = p ? Qtrue : Qfalse;
+	free(p);
+	return r;
+}
+
 void init_graphics(void)
 {
+	rb_define_module_function(rb_define_module("Graphics"), "mkxpz_try_malloc", g_try_malloc, 1);
+	rb_define_module_function(rb_define_module("Graphics"), "mkxpz_mem", g_mem, 0);
 	alloc_screen(rgss_version >= 2 ? 544 : 640, rgss_version >= 2 ? 416 : 480);
 	mGraphics = rb_define_module("Graphics");
 	rb_define_module_function(mGraphics, "update", g_update, 0);

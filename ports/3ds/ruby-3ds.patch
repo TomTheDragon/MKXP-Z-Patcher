@@ -82,7 +82,7 @@
      }
 --- a/marshal.c	2026-11-22 03:06:41.691633853 +0100
 +++ b/marshal.c	2026-11-22 03:06:41.694633878 +0100
-@@ -2204,6 +2204,245 @@
+@@ -2204,6 +2204,262 @@
      }
  }
  
@@ -93,6 +93,12 @@
 + * small pieces through IO#getbyte / IO#read calls: loading a 600 KB save
 + * file took seconds on the console (a save screen reading each save
 + * twice when selected). */
++static VALUE
++mkxpz_read_rest(VALUE port)
++{
++    return rb_funcall(port, s_read, 0);
++}
++
 +static VALUE
 +mkxpz_file_buffer(VALUE port, long *offset)
 +{
@@ -108,7 +114,18 @@
 +        *offset = pos - FIX2LONG(base);
 +        return buf;
 +    }
-+    buf = rb_funcall(port, s_read, 0);
++    /* (the rest of the file needs one block of memory that big: after a
++     * reset the heap can be in pieces, Changed's 650 KB save failed with
++     * NoMemoryError on an original 3DS; then from the file in small pieces
++     * after all) */
++    int state = 0;
++    buf = rb_protect(mkxpz_read_rest, port, &state);
++    if (state) {
++        if (!rb_obj_is_kind_of(rb_errinfo(), rb_eNoMemError)) rb_jump_tag(state);
++        rb_set_errinfo(Qnil);
++        rb_funcall(port, rb_intern("seek"), 1, LONG2NUM(pos));
++        return Qnil;
++    }
 +    if (!RB_TYPE_P(buf, T_STRING)) return Qnil;
 +    rb_str_freeze(buf);
 +    rb_funcall(port, rb_intern("seek"), 1, LONG2NUM(pos));
@@ -328,7 +345,7 @@
  VALUE
  rb_marshal_load_with_proc(VALUE port, VALUE proc, bool freeze)
  {
-@@ -2211,11 +2450,19 @@
+@@ -2211,11 +2467,19 @@
      VALUE v;
      VALUE wrapper; /* used to avoid memory leak in case of exception */
      struct load_arg *arg;
@@ -348,7 +365,7 @@
      else if (rb_respond_to(port, s_getbyte) && rb_respond_to(port, s_read)) {
  	rb_check_funcall(port, s_binmode, 0, 0);
      }
-@@ -2224,7 +2471,7 @@
+@@ -2224,7 +2488,7 @@
      }
      wrapper = TypedData_Make_Struct(0, struct load_arg, &load_arg_data, arg);
      arg->src = port;
@@ -357,7 +374,7 @@
      arg->symbols = st_init_numtable();
      arg->data    = rb_init_identtable();
      arg->partial_objects = rb_init_identtable();
-@@ -2254,8 +2501,15 @@
+@@ -2254,8 +2518,15 @@
  
      if (!NIL_P(proc)) arg->proc = proc;
      v = r_object(arg);
@@ -373,7 +390,7 @@
  
      return v;
  }
-@@ -2382,6 +2636,7 @@
+@@ -2382,6 +2653,7 @@
  Init_marshal(void)
  {
      VALUE rb_mMarshal = rb_define_module("Marshal");
