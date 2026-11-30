@@ -325,6 +325,23 @@ Measured in Azahar (original 3DS mode) on Dazed's first map:
   maps: ~4 MB instead of ~10 MB. Three 1536x1024 sheets on screen in one
   frame need more textures than graphics memory holds (one or two fit).
 
+- Sprite_Character (VX) per sprite 8.4 -> 5.1 us (emulator; measured with
+  a C benchmark of the building blocks and early returns per stage,
+  2026-11-30): IVS() inline like IV() (162 -> 68 ns); IV() compares only
+  the class (IvCache holds a C object's class with the lowest bit set, so
+  a match means a plain object); variables a class doesn't have are
+  remembered as absent (IV_ABSENT, with the class table's size: looked up
+  again once it grows) - Sprite_Base's @animation exists only after an
+  animation, and each read was Ruby's two table lookups (2.4 us of the
+  sprite's 8.4); $game_map read once per update_characters; one type
+  check; each sprite variable read once; floor_div/floor_mod by constant
+  powers of two as shift/mask. Busy maps 10-17% less script time. The
+  profiler's "Sprite#update (C)" is the native Sprite_Character#update
+  (C time shows up at the next method entry). "Hash#==" (12% on map 88)
+  was VX's get_character ("events == nil": Hash#== asks nil for to_hash),
+  gone with the native get_character. Test: sprite properties of the
+  visible character sprites after 900 frames, native vs all Ruby.
+
 - NoMemoryError loading Changed's 650 KB shark boss save a second time
   (load, reset, load; original 3DS memory: file mkxpz-lowmem), with 9 MB
   free. Three things (2026-11-29):

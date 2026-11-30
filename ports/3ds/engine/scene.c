@@ -910,8 +910,23 @@ static int num_int(Num a, int lo, int hi)
 		return 0;
 	return v < lo ? lo : v > hi ? hi : (int) v;
 }
-static long long floor_div(long long a, long long b) { long long q = a / b; return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q; }
-static long long floor_mod(long long a, long long b) { return a - floor_div(a, b) * b; }
+/* Ruby's floor division and modulo. The ARM11 has no divide instruction and
+ * a 64-bit "/" or "%" is a library call (~twelve per sprite); by a constant
+ * power of two (all calls here) they're a shift and a mask, which floor
+ * for negative numbers too (GCC's >> on signed values is arithmetic) */
+static inline long long floor_div(long long a, long long b)
+{
+	if (__builtin_constant_p(b) && b > 0 && !(b & (b - 1)))
+		return a >> __builtin_ctzll((unsigned long long) b);
+	long long q = a / b;
+	return (a % b != 0 && (a < 0) != (b < 0)) ? q - 1 : q;
+}
+static inline long long floor_mod(long long a, long long b)
+{
+	if (__builtin_constant_p(b) && b > 0 && !(b & (b - 1)))
+		return a & (b - 1);
+	return a - floor_div(a, b) * b;
+}
 
 /* Game_Map#adjust_x / adjust_y */
 
@@ -1062,14 +1077,19 @@ static struct {
 	VALUE sprite_class, chr_class;
 } vxc;
 
+static VALUE vx_loop_gm = Qundef; /* $game_map while update_characters runs */
 static VALUE fast_update_vx(VALUE self)
 {
 	IvSet me;
 	mkxpz_ivars(self, &me);
 	VALUE chr = IVS(&me, iv_character);
-	VALUE gm = mkxpz_gvar(id_game_map);
-	if (vxc.frame != graphics_frame() || vxc.gm != gm || RB_SPECIAL_CONST_P(gm) || IV(gm, iv_map) != vxc.map) {
-		vxc.frame = graphics_frame();
+	int frame = graphics_frame();
+	VALUE gm = vx_loop_gm; /* (taken at once: never left over after an error) */
+	vx_loop_gm = Qundef;
+	if (gm == Qundef)
+		gm = mkxpz_gvar(id_game_map);
+	if (vxc.frame != frame || vxc.gm != gm || RB_SPECIAL_CONST_P(gm) || IV(gm, iv_map) != vxc.map) {
+		vxc.frame = frame;
 		vxc.gm = gm;
 		vxc.gm_ok = !RB_SPECIAL_CONST_P(gm) && fast_ok(CLASS_OF(gm), 2);
 		vxc.map = vxc.gm_ok ? IV(gm, iv_map) : Qnil;
@@ -1098,10 +1118,13 @@ static VALUE fast_update_vx(VALUE self)
 	    FIX2LONG(bid) != 0)
 		return rb_funcall(self, id_slow_update, 0);
 	/* Sprite_Base#update: Sprite#update, @@animations.clear */
-	sprite_update(self);
-	if (animations_frame != graphics_frame()) {
+	Sprite *s = sprite_get(self);
+	if (s->flash_left > 0)
+		s->flash_left--;
+	s->wave_phase += s->wave_speed / 180.0;
+	if (animations_frame != frame) {
 		animations_cv = rb_cvar_get(cSpriteBase, cv_animations);
-		animations_frame = graphics_frame();
+		animations_frame = frame;
 	}
 	if (RB_TYPE_P(animations_cv, T_ARRAY)) {
 		if (RARRAY_LEN(animations_cv))
@@ -1110,17 +1133,20 @@ static VALUE fast_update_vx(VALUE self)
 		rb_funcall(animations_cv, id_clear, 0);
 	}
 	/* update_bitmap: only when the graphic changed */
-	if (!rb_equal(IVS(&me, iv_tile_id), IV(chr, iv_tile_id)) ||
-	    !rb_equal(IVS(&me, iv_character_name), IV(chr, iv_character_name)) ||
-	    !rb_equal(IVS(&me, iv_character_index), IV(chr, iv_character_index)))
+	VALUE ctile = IV(chr, iv_tile_id), name = IV(chr, iv_character_name), cidx = IV(chr, iv_character_index);
+	VALUE tile = IVS(&me, iv_tile_id);
+	if (!rb_equal(tile, ctile) || !rb_equal(IVS(&me, iv_character_name), name) ||
+	    !rb_equal(IVS(&me, iv_character_index), cidx))
 	{
 		rb_funcall(self, id_update_bitmap, 0);
 		mkxpz_ivars(self, &me); /* (it sets variables, maybe new ones) */
+		tile = IVS(&me, iv_tile_id);
+		if (s->disposed)
+			rb_raise(eRGSSError, "disposed sprite");
 	}
-	Sprite *s = sprite_get(self);
 	s->visible = !RTEST(IV(chr, iv_transparent));
 	/* screen_x, screen_y, screen_z */
-	VALUE ctile = IV(chr, iv_tile_id), name = IV(chr, iv_character_name), prio = IV(chr, iv_priority_type);
+	VALUE prio = IV(chr, iv_priority_type);
 	VALUE peak = IV(chr, iv_jump_peak), count = IV(chr, iv_jump_count);
 	long long ax, ay;
 	bool sx_set = false;
@@ -1157,10 +1183,9 @@ static VALUE fast_update_vx(VALUE self)
 		}
 	}
 	/* update_src_rect */
-	VALUE tile = IVS(&me, iv_tile_id);
 	if (rb_equal(tile, INT2FIX(0))) {
-		VALUE idx = IV(chr, iv_character_index), pat = IV(chr, iv_pattern);
-		VALUE dir = IV(chr, iv_direction), cw = IVS(&me, iv_cw), ch = IVS(&me, iv_ch);
+		VALUE idx = cidx, pat = IV(chr, iv_pattern);
+		VALUE dir = IV(chr, iv_direction), cw = ow, ch = oh;
 		if (FIXNUM_P(idx) && FIXNUM_P(pat) && FIXNUM_P(dir) && FIXNUM_P(cw) && FIXNUM_P(ch)) {
 			long long index = FIX2LONG(idx), pattern = FIX2LONG(pat) < 3 ? FIX2LONG(pat) : 1;
 			Rect *r = rect_get(s->src_rect);
@@ -1205,7 +1230,7 @@ static VALUE fast_update_vx(VALUE self)
 		rb_funcall(self, rb_intern("bush_depth="), 1, bu);
 	}
 	/* update_balloon: only while one shows */
-	VALUE bd = IVS(&me, iv_balloon_duration);
+	VALUE bd = bdur;
 	if (!FIXNUM_P(bd) || FIX2LONG(bd) > 0)
 		rb_funcall(self, id_update_balloon, 0);
 	return Qnil;
@@ -1223,12 +1248,16 @@ static VALUE fast_update_characters_vx(VALUE self)
 	VALUE list = IV(self, iv_character_sprites_vx);
 	if (!RB_TYPE_P(list, T_ARRAY))
 		return rb_funcall(self, id_slow_update_characters_vx, 0);
+	VALUE gm = mkxpz_gvar(id_game_map); /* (read once, not per sprite) */
 	for (long i = 0; i < RARRAY_LEN(list); i++) {
 		VALUE sp = RARRAY_AREF(list, i);
-		if (!RB_SPECIAL_CONST_P(sp) && CLASS_OF(sp) == vx_sprite_class)
+		if (!RB_SPECIAL_CONST_P(sp) && CLASS_OF(sp) == vx_sprite_class) {
+			vx_loop_gm = gm;
 			fast_update_vx(sp);
-		else
+		} else {
 			rb_funcall(sp, rb_intern("update"), 0);
+			gm = mkxpz_gvar(id_game_map); /* (Ruby may have changed anything) */
+		}
 	}
 	return list;
 }

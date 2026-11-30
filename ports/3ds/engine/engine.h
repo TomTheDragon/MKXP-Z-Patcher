@@ -354,24 +354,38 @@ extern bool quit_to_list;   /* main.c: the game quits, then the list again */
 extern bool quit_now;       /* main.c: settings "Quit to ...": no question afterwards */
 void audio_volumes_changed(void);
 /* rbinternal.c: Ruby internals */
-typedef struct { VALUE klass; uint32_t index; } IvCache;
+/* (index IV_ABSENT: the class had no such variable while its table had
+ * absent_n entries; looked up again once the table has grown) */
+typedef struct { VALUE klass; uint32_t index, absent_n; } IvCache;
+#define IV_ABSENT 0xffffffffu
 VALUE mkxpz_ivar(VALUE obj, ID id, IvCache *c);
 VALUE mkxpz_gvar(ID id);
 /* a C object's instance variables, its table looked up once (IV() looks
  * it up each time); taken again after anything that may add one (a call
  * into Ruby) */
-typedef struct { VALUE obj; VALUE *ptr; uint32_t n; } IvSet;
+typedef struct { VALUE obj; VALUE *ptr; uint32_t n; VALUE klass; } IvSet;
 void mkxpz_ivars(VALUE obj, IvSet *set);
 VALUE mkxpz_ivar_from(IvSet *set, ID id, IvCache *c);
-#define IVS(set, id) ({ static IvCache ivs_c_; mkxpz_ivar_from((set), (id), &ivs_c_); })
+static inline VALUE mkxpz_ivar_from_fast(IvSet *set, ID id, IvCache *c)
+{
+	if (set->ptr && set->klass == c->klass && c->index < set->n) {
+		VALUE v = set->ptr[c->index];
+		return v == Qundef ? Qnil : v;
+	}
+	return mkxpz_ivar_from(set, id, c);
+}
+#define IVS(set, id) ({ static IvCache ivs_c_; mkxpz_ivar_from_fast((set), (id), &ivs_c_); })
 VALUE mkxpz_frame_class_name(VALUE frame, bool *singleton);
 /* (the common case inline: a plain object of the cached class; else the
  * function, which also fills the cache) */
+/* (c->klass holds a class only for plain objects (T_OBJECT); for C objects
+ * it's the class with the lowest bit set, so a matching class here means a
+ * plain object without looking at the type) */
 static inline VALUE mkxpz_ivar_fast(VALUE obj, ID id, IvCache *c)
 {
-	if (!RB_SPECIAL_CONST_P(obj) && RB_BUILTIN_TYPE(obj) == T_OBJECT && RBASIC(obj)->klass == c->klass) {
+	if (!RB_SPECIAL_CONST_P(obj) && RBASIC(obj)->klass == c->klass) {
 		if (c->index >= ROBJECT_NUMIV(obj))
-			return Qnil;
+			return c->index == IV_ABSENT ? mkxpz_ivar(obj, id, c) : Qnil;
 		VALUE v = ROBJECT_IVPTR(obj)[c->index];
 		return v == Qundef ? Qnil : v;
 	}
