@@ -57,12 +57,14 @@ static int present_eye;
  * sheet: one 1 MB piece instead of 24 MB). Pieces not drawn lately make
  * room when memory runs out. An image drawn into refills its pieces. */
 #define MAXP 8            /* whole textures: up to 8x8 pieces */
-#define MAXSP 32          /* sparse ones: up to 32x32 pieces of SPARSE_PIECE */
+#define MAXSP 128         /* sparse ones: up to 128 pieces of SPARSE_PIECE across / down
+                           * (Pokemon Essentials' tilesets: 256x16128), PWORDS * 64 in all
+                           * (Pocket Mirror's maze, a 3776x3300 parallax: 780) */
 /* 128x128 (64 KB): less of the empty space around figures than 256 pieces,
  * and the big sheets repeat cells (identical pieces share one texture:
  * GpuTex.alias). Changed's 28 sheets: 198 MB in 256 pieces, 84 MB so. */
 #define SPARSE_PIECE 128
-#define PWORDS 8          /* bit sets of pieces: up to 512 */
+#define PWORDS 64         /* bit sets of pieces: up to 4096 (only sparse textures have them) */
 /* texture formats (convert-images.py writes the one that represents the
  * image exactly into the .mkxi: Bitmap.tex_fmt): less graphics memory,
  * nothing lost. Bytes in memory as the GPU reads them (reversed, as
@@ -105,7 +107,7 @@ struct GpuTex {
 	bool sparse;      /* pieces made when drawn (see above) */
 	/* sparse: pieces there, pieces to read after the frame, pieces there
 	 * but fully transparent (no memory, not drawn) */
-	u64 have[PWORDS], want[PWORDS], empty[PWORDS];
+	u64 *have, *want, *empty; /* (PWORDS each, one block) */
 	short *alias; /* sparse: the piece whose texture piece k shows (the same tile), or k */
 	unsigned char fmt; /* TEX_FMT index: an unchanged file image in the format that fits it exactly */
 	unsigned *piece_used; /* sparse: frame each piece was last drawn */
@@ -130,6 +132,7 @@ static void gputex_free(GpuTex *g)
 		free(g->tex);
 		free(g->piece_used);
 		free(g->alias);
+		free(g->have);
 	}
 	free(g);
 }
@@ -1103,17 +1106,21 @@ static GpuTex *texture_of(Bitmap *b)
 		GpuTex t = { 0 };
 		t.nx = split_grid(b->w, t.xs);
 		t.ny = split_grid(b->h, t.ys);
-		if (t.nx && t.ny && (g = malloc(sizeof *g))) {
+		if (t.nx && t.ny && t.nx * t.ny <= PWORDS * 64 && (g = malloc(sizeof *g))) {
 			/* a sparse texture: no pieces yet (draw_pieces asks for them) */
 			*g = t;
 			g->tex = calloc((size_t) t.nx * t.ny, sizeof *g->tex);
 			g->piece_used = calloc((size_t) t.nx * t.ny, sizeof *g->piece_used);
-			if (!g->tex || !g->piece_used) {
+			g->have = calloc(3 * PWORDS, sizeof *g->have);
+			if (!g->tex || !g->piece_used || !g->have) {
 				free(g->tex);
 				free(g->piece_used);
+				free(g->have);
 				free(g);
 				return NULL;
 			}
+			g->want = g->have + PWORDS;
+			g->empty = g->have + 2 * PWORDS;
 			/* identical pieces (the file's tiles say so): one texture */
 			g->alias = malloc(sizeof *g->alias * t.nx * t.ny);
 			for (int k = 0; g->alias && k < t.nx * t.ny; k++)
@@ -1158,6 +1165,18 @@ static GpuTex *texture_of(Bitmap *b)
 		for (int j = 0; j < t.ny; j++)
 			for (int i = 0; i < t.nx; i++)
 				need += (size_t) pow2(t.xs[i + 1] - t.xs[i]) * pow2(t.ys[j + 1] - t.ys[j]) * TEX_FMT[fmt].bits / 8;
+		/* (more than all graphics memory: evicting everything else first
+		 * would only make the rest load again every frame) */
+		static size_t linear_most;
+		if (linearSpaceFree() > linear_most)
+			linear_most = linearSpaceFree();
+		if (need + LINEAR_RESERVE > linear_most) {
+			static unsigned toobig;
+			if (toobig++ < 10)
+				log_only("texture %dx%d (%u KB): more than the graphics memory\n", b->w, b->h, (unsigned) (need / 1024));
+			gpu_null_alloc++;
+			return NULL;
+		}
 		while (linearSpaceFree() < need + LINEAR_RESERVE && (evict_one() || audio_release_memory()))
 			gpu_evictions++;
 		g = malloc(sizeof *g);
@@ -1401,7 +1420,31 @@ void gpu_draw(Canvas *c, Bitmap *src, Rect sr, const DrawOpts *o)
 		            a * o->bush_opacity / 255.0f);
 		return;
 	}
-	draw_pieces(g, sr, o->x, o->y, o, a);
+	float ox = o->x, oy = o->y;
+	if (g->sparse && o->angle == 0 && !o->mirror && o->zx > 0 && o->zy > 0) {
+		/* a big image in pieces: only the part inside the clip area (a
+		 * map-sized parallax or picture otherwise asked for all its pieces,
+		 * Pocket Mirror's maze 780 of them, 49 MB) */
+		double x0 = o->x, y0 = o->y, zx = o->zx, zy = o->zy;
+		double cx0 = c->clip.x > x0 ? c->clip.x : x0, cy0 = c->clip.y > y0 ? c->clip.y : y0;
+		double cx1 = x0 + sr.w * zx, cy1 = y0 + sr.h * zy;
+		if (c->clip.x + c->clip.w < cx1)
+			cx1 = c->clip.x + c->clip.w;
+		if (c->clip.y + c->clip.h < cy1)
+			cy1 = c->clip.y + c->clip.h;
+		if (cx0 >= cx1 || cy0 >= cy1)
+			return;
+		int sx0 = (int) floor((cx0 - x0) / zx), sy0 = (int) floor((cy0 - y0) / zy);
+		int sx1 = (int) ceil((cx1 - x0) / zx), sy1 = (int) ceil((cy1 - y0) / zy);
+		if (sx1 > sr.w)
+			sx1 = sr.w;
+		if (sy1 > sr.h)
+			sy1 = sr.h;
+		ox = (float) (x0 + sx0 * zx);
+		oy = (float) (y0 + sy0 * zy);
+		sr = (Rect) { sr.x + sx0, sr.y + sy0, sx1 - sx0, sy1 - sy0 };
+	}
+	draw_pieces(g, sr, ox, oy, o, a);
 }
 
 void gpu_fill(Canvas *c, Rect r, const Color *col, int alpha)

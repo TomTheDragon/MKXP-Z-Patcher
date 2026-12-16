@@ -283,7 +283,7 @@ static bool px_kept_release(bool in_arena)
 static bool px_keep(Bitmap *b)
 {
 	size_t n = (size_t) b->w * b->h * 4;
-	if (!b->file || !b->px || b->version != b->file_version || n > 1024 * 1024 ||
+	if (!b->file || b->packed || !b->px || b->version != b->file_version || n > 1024 * 1024 ||
 	    heap_free() < HEAP_RESERVE + 2 * 1024 * 1024)
 		return false;
 	char *path = strdup(b->file);
@@ -346,9 +346,14 @@ static void make_room(size_t need)
 
 static bool load_image(Bitmap *b, const char *path);
 
-static Bitmap *reload_target;
+static bool packed_load(Bitmap *t, Bitmap *b);
+static bool tiled_rows(Bitmap *b, int y0, int y1, bool (*rows)(void *ctx, int y0, int n, const px_t *px), void *ctx);
+static void bitmap_forget_file(Bitmap *b);
+static Bitmap *reload_target, *reload_of;
 static VALUE reload_protected(VALUE path)
 {
+	if (reload_of->packed)
+		return packed_load(reload_target, reload_of) ? Qtrue : Qfalse;
 	return load_image(reload_target, (const char *) path) ? Qtrue : Qfalse;
 }
 
@@ -363,6 +368,7 @@ px_t *bitmap_px(Bitmap *b)
 		/* (no Ruby error from here: it may be in the middle of drawing) */
 		int state = 0;
 		reload_target = &t;
+		reload_of = b;
 		u64 t_load = svcGetSystemTick();
 		VALUE ok = rb_protect(reload_protected, (VALUE) b->file, &state);
 		log_slow_load("pixels again", b->file, t_load);
@@ -397,6 +403,7 @@ static void bitmap_forget_file(Bitmap *b)
 	b->blk = NULL;
 	b->nblk = 0;
 	b->lz_tried = false;
+	b->packed = false;
 }
 
 /* --- random access to a big .mkxi: its LZ4 frame has independent blocks
@@ -425,6 +432,42 @@ static bool mkxi_index(Bitmap *b)
 	fseek(f, 0, SEEK_END);
 	long size = ftell(f);
 	fseek(f, 0, SEEK_SET);
+	if (size > 32 && (size_t) size > LZ_KEEP_MAX) {
+		/* a tiled one too big to keep (Pocket Mirror's 3776x3300 maze
+		 * parallax: 14 MB): only its table; each tile read from the file
+		 * when needed (bitmap_tile) */
+		unsigned char h[24];
+		uint32_t *blk = NULL;
+		int tile = 0, n = 0;
+		if (fread(h, 1, 24, f) == 24 && !memcmp(h, "MKXI", 4) && (le32(h + 4) & 0xff) == 2 && (int) le32(h + 8) == b->w &&
+		    (int) le32(h + 12) == b->h) {
+			tile = (int) le32(h + 16);
+			n = (int) le32(h + 20);
+			int tx = tile > 0 ? (b->w + tile - 1) / tile : 0, ty = tile > 0 ? (b->h + tile - 1) / tile : 0;
+			blk = tile > 0 && n == tx * ty && (size_t) 24 + 8u * n <= (size_t) size ? malloc(8u * n) : NULL;
+			if (blk && fread(blk, 8, (size_t) n, f) != (size_t) n) {
+				free(blk);
+				blk = NULL;
+			}
+			for (int i = 0; blk && i < n; i++) {
+				blk[2 * i] = le32((unsigned char *) &blk[2 * i]);
+				blk[2 * i + 1] = le32((unsigned char *) &blk[2 * i + 1]);
+				if ((size_t) blk[2 * i] + blk[2 * i + 1] > (size_t) size) {
+					free(blk);
+					blk = NULL;
+				}
+			}
+		}
+		fclose(f);
+		if (!blk)
+			return false;
+		b->lz = NULL;
+		b->blk = blk;
+		b->nblk = n;
+		b->blk_max = tile;
+		b->mkxi_version = 2;
+		return true;
+	}
 	unsigned char *d = size > 32 && (size_t) size <= LZ_KEEP_MAX ? malloc((size_t) size) : NULL;
 	bool ok = d && fread(d, 1, (size_t) size, f) == (size_t) size;
 	fclose(f);
@@ -542,9 +585,125 @@ const px_t *bitmap_tile(Bitmap *b, int i, int j, int *tw, int *th, int *tile)
 		memset(buf, 0, want); /* (fully transparent: not stored) */
 		return buf;
 	}
-	if (!lz4_frame(b->lz + b->blk[2 * k], b->blk[2 * k + 1], (unsigned char *) buf, want))
+	const unsigned char *src = b->lz ? b->lz + b->blk[2 * k] : NULL;
+	if (!src) {
+		/* (the table only: the tile from the file; the last file kept open) */
+		static FILE *tf;
+		static char *tf_name;
+		static unsigned char *in;
+		static size_t in_cap;
+		if (!tf_name || strcmp(tf_name, b->file)) {
+			if (tf)
+				fclose(tf);
+			free(tf_name);
+			tf = fopen(b->file, "rb");
+			tf_name = tf ? strdup(b->file) : NULL;
+			if (!tf_name && tf) {
+				fclose(tf);
+				tf = NULL;
+			}
+		}
+		size_t len = b->blk[2 * k + 1];
+		if (len > in_cap) {
+			unsigned char *n = realloc(in, len);
+			if (!n)
+				return NULL;
+			in = n;
+			in_cap = len;
+		}
+		if (!tf || fseek(tf, (long) b->blk[2 * k], SEEK_SET) || fread(in, 1, len, tf) != len)
+			return NULL;
+		src = in;
+	}
+	if (!lz4_frame(src, b->blk[2 * k + 1], (unsigned char *) buf, want))
 		return NULL;
 	return buf;
+}
+
+/* --- an image the game has drawn itself, packed in memory as a tiled .mkxi
+ * (Pokemon Essentials expands each animated autotile to 512x768: 1.5 MB,
+ * 30-60 KB packed): its pixels can then be let go of like a file's */
+#define PACK_TILE 128
+static VALUE bitmap_pack_m(VALUE self)
+{
+	Bitmap *b = bitmap_get(self);
+	if (b->packed && b->version == b->file_version)
+		return Qtrue;
+	if (b->file || b->nops || (size_t) b->w * b->h * 4 < 256 * 1024)
+		return Qfalse;
+	int tx = (b->w + PACK_TILE - 1) / PACK_TILE, ty = (b->h + PACK_TILE - 1) / PACK_TILE, n = tx * ty;
+	size_t bound = LZ4F_compressFrameBound(PACK_TILE * PACK_TILE * 4, NULL), at = 24 + 8u * n, cap = at;
+	unsigned char *out = malloc(cap), *frame = malloc(bound);
+	px_t *tile = malloc(PACK_TILE * PACK_TILE * 4);
+	uint32_t *blk = calloc((size_t) n, 8);
+	LZ4F_cctx *cctx = NULL;
+	bool ok = out && frame && tile && blk && !LZ4F_isError(LZ4F_createCompressionContext(&cctx, LZ4F_VERSION));
+	for (int k = 0; ok && k < n; k++) {
+		int x = k % tx * PACK_TILE, y = k / tx * PACK_TILE;
+		int w = b->w - x < PACK_TILE ? b->w - x : PACK_TILE, h = b->h - y < PACK_TILE ? b->h - y : PACK_TILE;
+		for (int r = 0; r < h; r++)
+			memcpy(tile + (size_t) r * w, b->px + (size_t) (y + r) * b->w + x, (size_t) w * 4);
+		/* (in steps, not LZ4F_compressFrame: that needs 16 KB of stack) */
+		size_t len = LZ4F_compressBegin(cctx, frame, bound, NULL), m = 0, e = 0;
+		ok = !LZ4F_isError(len) && !LZ4F_isError(m = LZ4F_compressUpdate(cctx, frame + len, bound - len, tile, (size_t) w * h * 4, NULL)) &&
+		     !LZ4F_isError(e = LZ4F_compressEnd(cctx, frame + len + m, bound - len - m, NULL));
+		len += m + e;
+		if (ok && at + len > cap) {
+			cap = at + len + (at + len) / 2;
+			unsigned char *more = realloc(out, cap);
+			if (more)
+				out = more;
+			ok = more != NULL;
+		}
+		if (ok) {
+			memcpy(out + at, frame, len);
+			blk[2 * k] = (uint32_t) at;
+			blk[2 * k + 1] = (uint32_t) len;
+			at += len;
+		}
+	}
+	if (cctx)
+		LZ4F_freeCompressionContext(cctx);
+	free(tile);
+	free(frame);
+	char *name = ok ? strdup("(packed).mkxi") : NULL;
+	if (!name) {
+		free(out);
+		free(blk);
+		return Qfalse;
+	}
+	unsigned char *fit = realloc(out, at);
+	bitmap_forget_file(b);
+	b->lz = fit ? fit : out;
+	b->blk = blk;
+	b->nblk = n;
+	b->blk_max = PACK_TILE;
+	b->mkxi_version = 2;
+	b->tex_fmt = 0;
+	b->packed = true;
+	b->file = name;
+	b->file_version = b->version;
+	px_free(b->px, (size_t) b->w * b->h * 4);
+	b->px = NULL;
+	b->dropped = true;
+	return Qtrue;
+}
+
+static bool packed_rows(void *ctx, int y0, int n, const px_t *px)
+{
+	Bitmap *t = ctx;
+	memcpy(t->px + (size_t) y0 * t->w, px, (size_t) n * t->w * 4);
+	return true;
+}
+
+static bool packed_load(Bitmap *t, Bitmap *b)
+{
+	t->px = px_alloc((size_t) b->w * b->h * 4, false);
+	if (!t->px)
+		return false;
+	t->w = b->w;
+	t->h = b->h;
+	return tiled_rows(b, 0, b->h, packed_rows, t);
 }
 
 /* (gpu.c) a tiled image's tile size (0: not tiled) */
@@ -791,7 +950,7 @@ static bool load_mkxi(Bitmap *b, const char *path)
 		b->tex_fmt = (unsigned char) ((head[1] >> 8) & 0x7f);
 		head[1] &= 0xff;
 	}
-	if (ok && !memcmp(head, "MKXI", 4) && head[1] == 2 && head[2] && head[3] && head[2] <= 8192 && head[3] <= 8192 &&
+	if (ok && !memcmp(head, "MKXI", 4) && head[1] == 2 && head[2] && head[3] && head[2] <= 16384 && head[3] <= 16384 &&
 	    size >= 24) {
 		/* tiled (version 2): each tile into its place */
 		int t = (int) le32(data + 16), n = (int) le32(data + 20);
@@ -825,7 +984,7 @@ static bool load_mkxi(Bitmap *b, const char *path)
 		}
 		return true;
 	}
-	if (!ok || memcmp(head, "MKXI", 4) || head[1] != 1 || !head[2] || !head[3] || head[2] > 8192 || head[3] > 8192) {
+	if (!ok || memcmp(head, "MKXI", 4) || head[1] != 1 || !head[2] || !head[3] || head[2] > 16384 || head[3] > 16384) {
 		px_free(data, size > 16 ? size : 0);
 		return false;
 	}
@@ -994,7 +1153,7 @@ static VALUE bitmap_init(int argc, VALUE *argv, VALUE self)
 			FILE *hf = fopen(path, "rb");
 			uint32_t head[4];
 			if (hf && fread(head, 1, 16, hf) == 16 && !memcmp(head, "MKXI", 4) && ((head[1] & 0xff) == 1 || (head[1] & 0xff) == 2) &&
-			    head[2] && head[3] && head[2] <= 8192 && head[3] <= 8192 && (size_t) head[2] * head[3] * 4 >= 256 * 1024) {
+			    head[2] && head[3] && head[2] <= 16384 && head[3] <= 16384 && (size_t) head[2] * head[3] * 4 >= 256 * 1024) {
 				b->tex_fmt = (unsigned char) ((head[1] >> 8) & 0x7f);
 				b->w = (int) head[2];
 				b->h = (int) head[3];
@@ -1252,7 +1411,9 @@ static VALUE bitmap_blt_m(int argc, VALUE *argv, VALUE self)
 	Bitmap *d = bitmap_get(self);
 	int op = argc == 5 ? CLAMP(num2int(argv[4]), 0, 255) : 255;
 	Bitmap *big = rb_check_typeddata(argv[2], &bitmap_type);
-	if (!big->disposed && !big->px && big->dropped && (size_t) big->w * big->h * 4 >= BIG_SOURCE &&
+	/* (a smaller one too when it wouldn't fit in one piece right now) */
+	size_t big_n = (size_t) big->w * big->h * 4;
+	if (!big->disposed && !big->px && big->dropped && (big_n >= BIG_SOURCE || (big_n >= 256 * 1024 && !mem_arena_fits(big_n))) &&
 	    blt_from_file(d, num2int(argv[0]), num2int(argv[1]), big, rect_arg(argv[3]), op))
 		return self;
 	Bitmap *s = bitmap_get(argv[2]);
@@ -1625,6 +1786,7 @@ void init_bitmap(void)
 	rb_define_method(cBitmap, "height", bitmap_height, 0);
 	rb_define_method(cBitmap, "rect", bitmap_rect, 0);
 	rb_define_method(cBitmap, "blt", bitmap_blt_m, -1);
+	rb_define_method(cBitmap, "mkxpz_pack", bitmap_pack_m, 0);
 	rb_define_method(cBitmap, "mkxpz_take", bitmap_take, 1);
 	rb_define_method(cBitmap, "mkxpz_text_mult=", bitmap_set_text_mult, 1);
 	rb_define_method(cBitmap, "stretch_blt", bitmap_stretch_blt, -1);

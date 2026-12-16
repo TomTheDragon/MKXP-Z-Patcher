@@ -152,6 +152,37 @@ static int find(const char *name)
 	return -1;
 }
 
+/* find, or for an image / a sound the pack only has converted (.mkxi /
+ * .mkxa) the converted file: games check that "Foo.png" / "Foo.ogg"
+ * exists by opening it and reading a byte (Pokemon Essentials). Its
+ * contents aren't the original format; the engine itself looks for the
+ * converted names first. */
+static int find_or_converted(const char *name)
+{
+	int e = find(name);
+	if (e >= 0)
+		return e;
+	const char *dot = strrchr(name, '.');
+	if (!dot || strchr(dot, '/'))
+		return -1;
+	static const char *const images[] = { ".png", ".jpg", ".jpeg", ".bmp", ".gif", NULL };
+	static const char *const sounds[] = { ".ogg", ".oga", ".wav", ".mp3", ".mid", ".midi", ".wma", NULL };
+	const char *to = NULL;
+	for (int i = 0; !to && images[i]; i++)
+		if (!strcmp(dot, images[i]))
+			to = ".mkxi";
+	for (int i = 0; !to && sounds[i]; i++)
+		if (!strcmp(dot, sounds[i]))
+			to = ".mkxa";
+	char alt[512];
+	size_t stem = (size_t) (dot - name);
+	if (!to || stem + 6 > sizeof alt)
+		return -1;
+	memcpy(alt, name, stem);
+	memcpy(alt + stem, to, 6);
+	return find(alt);
+}
+
 /* a folder in the pack: some name starts with it and "/" */
 static bool is_dir(const char *name)
 {
@@ -314,7 +345,7 @@ void pack_note_write(const char *path)
 bool pack_first(const char *path)
 {
 	char name[512];
-	if (!pack_fs || !pack_name(path, name, sizeof name) || find(name) < 0)
+	if (!pack_fs || !pack_name(path, name, sizeof name) || find_or_converted(name) < 0)
 		return false;
 	const char *slash = strrchr(name, '/');
 	if (!slash)
@@ -333,7 +364,7 @@ int pack_open(struct _reent *r, void *fileStruct, const char *path, int flags)
 	char name[512];
 	if (!pack_fs || (flags & O_ACCMODE) != O_RDONLY || !pack_name(path, name, sizeof name))
 		return -1;
-	int e = find(name);
+	int e = find_or_converted(name);
 	if (e < 0)
 		return -1;
 	int s = slot_of(NULL);
@@ -418,7 +449,7 @@ int pack_stat(const char *path, struct stat *st)
 	char name[512];
 	if (!pack_fs || !pack_name(path, name, sizeof name))
 		return -1;
-	int e = find(name);
+	int e = find_or_converted(name);
 	if (e >= 0) {
 		fill_stat(st, entries[e].size, false);
 		return 0;

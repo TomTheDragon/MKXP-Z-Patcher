@@ -433,10 +433,60 @@ module Input
     def joystick; nil; end
     def rumble(*) nil; end
   end
+
+  # MKXP-Z's gamepad (Pokemon Essentials v22 reads its input from it: USE
+  # is the pad's A, BACK its B, ...): the 3DS's buttons as the RGSS keys
+  # they are (settings "Buttons"), A = confirm, B = cancel, X = the run /
+  # action key, shoulders = page up / down. No sticks (the circle pad is
+  # the D-pad already).
+  module Controller
+    BUTTONS = {
+      DPAD_DOWN: 2, DPAD_LEFT: 4, DPAD_RIGHT: 6, DPAD_UP: 8,
+      A: 13, B: 12, X: 11, Y: 16, LEFTSHOULDER: 17, RIGHTSHOULDER: 18
+    }
+    class << self
+      def pressex?(b) (k = BUTTONS[b]) ? Input.mkxpz_press?(k) : false; end
+      def triggerex?(b) (k = BUTTONS[b]) ? Input.mkxpz_trigger?(k) : false; end
+      def repeatex?(b) (k = BUTTONS[b]) ? Input.mkxpz_repeat?(k) : false; end
+      def releaseex?(b) (k = BUTTONS[b]) ? Input.mkxpz_released?(k) : false; end
+      def timeex?(*) 0.0; end
+      def repeatcount(*) 0; end
+      def axes_left; [0.0, 0.0]; end
+      def axes_right; [0.0, 0.0]; end
+      def axes_trigger; [0.0, 0.0]; end
+      def connected?; true; end
+      def name; 'Nintendo 3DS'; end
+      def power_level; :WIRED; end
+      def raw_button_states; []; end
+      def raw_axes; []; end
+    end
+  end unless const_defined?(:Controller, false)
 end
 
 class Bitmap
-  def self.max_size; 1024; end unless respond_to?(:max_size)
+  # (what MKXP-Z reports: the graphics chip's limit; here the engine cuts
+  # bigger images into pieces, so up to 4096. With 1024 Pokemon Essentials
+  # put its autotiles into two columns and then counted twice the frames:
+  # the water was missing half of the time)
+  def self.max_size; 4096; end unless respond_to?(:max_size)
+  # MKXP-Z's animated bitmaps (GIFs; Pokemon Essentials v22 asks every
+  # bitmap): none here, each bitmap is one still frame
+  def animated?; false; end
+  # (MKXP-Z: too big for one texture, so Essentials rearranges tall tilesets;
+  # here the engine draws tall images in pieces itself)
+  def mega?; false; end
+  def playing; false; end
+  def playing=(v); v; end
+  def play; end
+  def stop; end
+  def goto_and_stop(*) end
+  def goto_and_play(*) end
+  def current_frame; 0; end
+  def frame_count; 1; end
+  def frame_rate; 0; end
+  def frame_rate=(v); v; end
+  def looping; false; end
+  def looping=(v); v; end
 end
 
 # VX Ace's RGSS3 (and MKXP-Z) have it; games and the widescreen script
@@ -573,6 +623,7 @@ def mkxpz_stock?(klass, name)
   file, line = m.source_location
   return file.nil? if exp == :c
   return file == 'module_rpg.rb' && RubyVM::InstructionSequence.of(m).nil? if exp == :rpg
+  return file == 'module_rpg.rb' if exp == :rpgdef
   script = mkxpz_script_text(file) or return false
   return RubyVM::InstructionSequence.of(m).nil? && script.lines[line - 1].to_s =~ /\A\s*attr_(reader|accessor)\b/ if exp == :attr
   text = mkxpz_method_text(script, line) or return false
@@ -695,7 +746,51 @@ MKXPZ_FAST_NEEDS_VX = {
   event_update: %w[check_event_trigger_auto update_stop update_self_movement update_animation jumping? moving? dash?],
 }
 
+# Pokemon Essentials v22's map renderer (scene.c ess_tiles; checksums as
+# MKXPZ_STOCK's, of its own scripts)
+MKXPZ_STOCK_ESSENTIALS = {
+  'TilemapRenderer::TileSprite#set_bitmap' => 4010370046,
+  'TilemapRenderer#refresh_tile' => 1442344003,
+  'TilemapRenderer#refresh_tile_bitmap' => 3304309466,
+  'TilemapRenderer#refresh_tile_frame' => 3175389193,
+  'TilemapRenderer#refresh_tile_coordinates' => 850067320,
+  'TilemapRenderer#refresh_tile_z' => 2201095386,
+  'TilemapRenderer#check_if_screen_moved' => 662373485,
+  'TilemapRenderer#update' => 2400175294,
+}
+
+# RPG Maker XP's standard scripts (scene.c fast_update_xp): checksums of
+# Middens', Miserere's and Heartache 101's (the same in all three)
+MKXPZ_STOCK_XP = {
+  'Sprite_Character#update' => 1702685641,
+  'Game_Character#screen_x' => 4203108321,
+  'Game_Character#screen_y' => 1001730878,
+  'Game_Character#screen_z' => 3955743878,
+  'Game_Character#bush_depth' => 409376980,
+  'Game_Map#bush?' => 615482578,
+  'Game_Map#data' => 1975393011,
+  # (:rpgdef: the engine's own method, module_rpg.rb)
+  'RPG::Sprite#update' => :rpgdef, 'RPG::Sprite#x=' => :rpgdef, 'RPG::Sprite#y=' => :rpgdef, 'RPG::Map#data' => :rpg,
+}
+%w[tile_id character_name character_hue transparent pattern direction opacity blend_type animation_id].each do |n|
+  MKXPZ_STOCK_XP["Game_Character##{n}"] = :attr
+end
+%w[display_x display_y priorities].each { |n| MKXPZ_STOCK_XP["Game_Map##{n}"] = :attr }
+MKXPZ_STOCK_XP.update('Game_Event#refresh' => 4283089317, 'Game_Switches#[]' => 4115528993,
+                     'Game_Variables#[]' => 4177660106, 'Game_SelfSwitches#[]' => 3147546970)
+MKXPZ_FAST_NEEDS_XP = { event: [], switches: %w[[]], variables: %w[[]], self_switches: %w[[]] }
+MKXPZ_XP_EVENT_READERS = {
+  'RPG::Event' => %w[id pages],
+  'RPG::Event::Page' => %w[condition],
+  'RPG::Event::Page::Condition' => %w[switch1_valid switch1_id switch2_valid switch2_id variable_valid variable_id
+                                      variable_value self_switch_valid self_switch_ch],
+}
+MKXPZ_XP_EVENT_READERS.each { |k, names| names.each { |n| MKXPZ_STOCK_XP["#{k}##{n}"] = :rpg } }
+%w[update visible= z= opacity= blend_type= bush_depth= src_rect].each { |n| MKXPZ_STOCK_XP["Sprite##{n}"] = :c }
+MKXPZ_STOCK_RGSS1 = MKXPZ_STOCK_XP.merge(MKXPZ_STOCK_ESSENTIALS)
+
 def mkxpz_stock_table
+  return MKXPZ_STOCK_RGSS1 if $MKXPZ_RGSS == 1
   $MKXPZ_RGSS == 2 ? MKXPZ_STOCK_VX : MKXPZ_STOCK
 end
 
@@ -703,7 +798,14 @@ end
 # Scripts.rvdata(2), or a file (games that load their scripts from files)
 def mkxpz_script_text(file)
   return nil unless file
-  return $mkxpz_sections[file] if $mkxpz_sections.key?(file)
+  if $mkxpz_sections.key?(file)
+    i = $mkxpz_sections[file]
+    return nil unless i
+    return $mkxpz_fixed[file] if $mkxpz_fixed.key?(file)
+    # (one section kept unpacked: the checks ask for the same one in a row)
+    $mkxpz_last_text = [i, mkxpz_section_text(i)] unless $mkxpz_last_text && $mkxpz_last_text[0] == i
+    return $mkxpz_last_text[1]
+  end
   ($mkxpz_files ||= {})[file] ||= (File.exist?(file) ? File.read(file).force_encoding(Encoding::UTF_8) : false)
   $mkxpz_files[file] || nil
 end
@@ -711,14 +813,128 @@ end
 # (asked by the engine for each class it meets)
 def mkxpz_fast_ok?(klass, kind)
   return false if kind == :sprite && !(klass <= Sprite_Character)
-  needs = $MKXPZ_RGSS == 2 ? MKXPZ_FAST_NEEDS_VX : MKXPZ_FAST_NEEDS
+  needs = $MKXPZ_RGSS == 2 ? MKXPZ_FAST_NEEDS_VX : $MKXPZ_RGSS == 1 ? MKXPZ_FAST_NEEDS_XP : MKXPZ_FAST_NEEDS
   needs[kind].all? { |n| mkxpz_stock?(klass, n) }
 rescue StandardError
   false
 end
 
+# Pokemon Essentials: the autotiles it draws out (512x768 each, 1.5 MB, up to
+# seven per map) packed in memory, as long as nothing draws into them
+def mkxpz_pack_autotiles
+  return unless defined?(TilemapRenderer::AutotileExpander) && TilemapRenderer::AutotileExpander.respond_to?(:expand)
+  TilemapRenderer::AutotileExpander.singleton_class.class_eval do
+    alias_method :mkxpz_expand, :expand
+    def expand(bitmap)
+      made = mkxpz_expand(bitmap)
+      made.mkxpz_pack if made.is_a?(Bitmap) && !made.equal?(bitmap)
+      made
+    end
+  end
+rescue StandardError => e
+  mkxpz_log("autotiles: #{e.class}: #{e.message}")
+end
+
+# Pokemon Essentials: TilemapRenderer#update with its loop over the tile
+# sprites in C
+def mkxpz_fast_setup_essentials
+  return unless $MKXPZ_RGSS == 1 && defined?(TilemapRenderer::TileSprite) && defined?(Game_Map)
+  bad = MKXPZ_STOCK_ESSENTIALS.keys.reject do |k|
+    c, m = k.split('#')
+    mkxpz_stock?(Object.const_get(c), m)
+  end
+  return mkxpz_log("map tiles: Ruby (changed: #{bad.join(', ')})") unless bad.empty?
+  mkxpz_fast_install_essentials(TilemapRenderer)
+  TilemapRenderer.class_eval do
+    def update
+      %i[tone color].each do |what|
+        now = instance_variable_get(what == :tone ? :@tone : :@color)
+        next if now == (what == :tone ? @old_tone : @old_color)
+        @tiles.each { |col| col.each { |coord| coord.each { |t| what == :tone ? t.tone = now : t.color = now } } }
+        what == :tone ? @old_tone = now.clone : @old_color = now.clone
+      end
+      @tilesets.update
+      @autotiles.update
+      all = @need_refresh
+      ox, oy = @viewport.ox, @viewport.oy
+      all = true if ox != @old_viewport_ox || oy != @old_viewport_oy
+      @old_viewport_ox, @old_viewport_oy = ox, oy
+      @screen_moved = @screen_moved_vertically = false
+      bridge = $PokemonGlobal.bridge
+      @screen_moved_vertically = true if bridge != @bridge
+      @bridge = bridge
+      all = true if check_if_screen_moved
+      flags = (all ? 1 : 0) | (@autotiles.changed ? 2 : 0) | (@screen_moved ? 4 : 0) | (@screen_moved_vertically ? 8 : 0)
+      tw, th = TilemapRenderer::DISPLAY_TILE_WIDTH, TilemapRenderer::DISPLAY_TILE_HEIGHT
+      zx, zy = TilemapRenderer::ZOOM_X, TilemapRenderer::ZOOM_Y
+      $map_factory.maps.each do |map|
+        x = (map.display_x.to_f / Game_Map::X_SUBPIXELS).round
+        y = (map.display_y.to_f / Game_Map::Y_SUBPIXELS).round
+        x = (x + Graphics.width / 2) * zx - Graphics.width / 2 if zx != 1
+        y = (y + Graphics.height / 2) * zy - Graphics.height / 2 if zy != 1
+        x /= tw
+        y /= th
+        x0 = x < 0 ? -x : 0
+        y0 = y < 0 ? -y : 0
+        x1 = [@tiles_horizontal_count, map.width - x].min - 1
+        y1 = [@tiles_vertical_count, map.height - y].min - 1
+        next if x0 > x1 || y0 > y1
+        mkxpz_tiles(map, map.data, @tiles, @viewport, TilemapRenderer::TileSprite, x0, x1, y0, y1, x, y,
+                    @pixel_offset_x, @pixel_offset_y, tw, th, TilemapRenderer::SOURCE_TILE_HEIGHT, flags,
+                    bridge.to_i > 0 ? 1 : 0)
+      end
+      mkxpz_tiles_clear(@tiles)
+      @need_refresh = false
+      @autotiles.changed = false
+    end
+  end
+  mkxpz_log('map tiles: native (Pokemon Essentials)')
+rescue StandardError => e
+  mkxpz_log("map tiles: Ruby (#{e.class}: #{e.message})")
+end
+
+# (asked by scene.c fast_update_xp for each class it meets: bits for what
+# is the standard method there)
+def mkxpz_fast_xp_flags(klass, kind)
+  ok = ->(*names) { names.all? { |n| mkxpz_stock?(klass, n) } }
+  case kind
+  when :sprite
+    return 0 unless klass <= Sprite_Character && klass.instance_method(:update).owner == Sprite_Character
+    # (once the engine's update is in, the standard one is kept under
+    # another name)
+    upd = Sprite_Character.method_defined?(:mkxpz_slow_update) ? :mkxpz_slow_update : :update
+    ok.call(upd, :x=, :y=, :visible=, :z=, :opacity=, :blend_type=, :bush_depth=, :src_rect) &&
+      mkxpz_stock?(RPG::Sprite, :update) ? 1 : 0
+  when :character
+    return 0 unless ok.call(:tile_id, :character_name, :character_hue, :transparent, :pattern, :direction, :opacity,
+                            :blend_type, :animation_id)
+    1 | (ok.call(:screen_x) ? 2 : 0) | (ok.call(:screen_y) ? 4 : 0) | (ok.call(:screen_z) ? 8 : 0) |
+      (ok.call(:bush_depth) ? 16 : 0)
+  when :map
+    (ok.call(:display_x, :display_y) ? 1 : 0) | (ok.call(:priorities) ? 2 : 0) |
+      (ok.call(:bush?, :data) && mkxpz_stock?(RPG::Map, :data) ? 4 : 0)
+  else 0
+  end
+rescue StandardError
+  0
+end
+
+def mkxpz_fast_setup_xp
+  return unless defined?(Sprite_Character) && defined?(RPG::Sprite) && defined?(Game_Character) && defined?(Game_Map)
+  return unless Sprite_Character.superclass == RPG::Sprite && RPG::Sprite.superclass == Sprite
+  return unless mkxpz_fast_xp_flags(Sprite_Character, :sprite) == 1
+  Sprite_Character.send(:alias_method, :mkxpz_slow_update, :update)
+  mkxpz_fast_install_xp(Sprite_Character, RPG::Sprite)
+  c = mkxpz_fast_xp_flags(Game_Event, :character)
+  m = mkxpz_fast_xp_flags(Game_Map, :map)
+  mkxpz_log("character sprites: native (XP; events #{c.to_s(2)}, map #{m.to_s(2)})")
+rescue StandardError => e
+  mkxpz_log("character sprites: Ruby (#{e.class})")
+end
+
 def mkxpz_fast_setup
   return mkxpz_fast_setup_vx if $MKXPZ_RGSS == 2
+  return mkxpz_fast_setup_xp if $MKXPZ_RGSS == 1
   return if $MKXPZ_RGSS != 3 || MKXPZ_STOCK.empty?
   return unless defined?(Sprite_Character) && defined?(Sprite_Base) && defined?(Game_Event) && defined?(Game_Map)
   return unless Sprite_Character.superclass == Sprite_Base && Sprite_Base.superclass == Sprite
@@ -1022,8 +1238,24 @@ rescue StandardError => e
   mkxpz_log("switches: Ruby (#{e.class}: #{e.message})")
 end
 
+# RPG Maker XP's Game_Event#refresh in C (events.c fast_refresh_xp)
+def mkxpz_fast_setup_events_xp
+  return unless defined?(RPG::Event::Page::Condition) && defined?(Game_Event) && defined?(Game_Switches) &&
+                defined?(Game_Variables) && defined?(Game_SelfSwitches)
+  return unless MKXPZ_XP_EVENT_READERS.all? { |k, names| names.all? { |n| mkxpz_stock?(Object.const_get(k), n) } }
+  return mkxpz_log('events: Ruby refresh (not the standard XP one)') unless mkxpz_stock?(Game_Event, :refresh) &&
+                                                                          mkxpz_fast_ok?(Game_Event, :event)
+  return if mkxpz_native?(Game_Event, :refresh, Game_Event)
+  Game_Event.send(:alias_method, :mkxpz_slow_refresh, :refresh)
+  mkxpz_fast_install_events_xp(Game_Event)
+  mkxpz_log('events: native refresh (XP)')
+rescue StandardError => e
+  mkxpz_log("events: Ruby refresh (#{e.class})")
+end
+
 def mkxpz_fast_setup_events
   return mkxpz_fast_setup_events_vx if $MKXPZ_RGSS == 2
+  return mkxpz_fast_setup_events_xp if $MKXPZ_RGSS == 1
   return if $MKXPZ_RGSS != 3 || MKXPZ_STOCK.empty? || !defined?(RPG::Event::Page::Condition)
   return unless defined?(Game_Event) && defined?(Game_Switches) && defined?(Game_Variables) && defined?(Game_SelfSwitches)
   readers = {
@@ -1247,24 +1479,122 @@ rescue StandardError => e
   mkxpz_log("save probe: #{e.class}")
 end
 
+def mkxpz_section_text(i)
+  Zlib::Inflate.inflate($RGSS_SCRIPTS[i][2]).force_encoding(Encoding::UTF_8)
+end
+
+# MKXP-Z's Sprite extras (Pokemon Essentials' battle animations set them
+# for every picture): kept, not drawn (no inverted colors, no pattern laid
+# over a sprite)
+class Sprite
+  attr_accessor :pattern
+  attr_writer :invert, :pattern_tile, :pattern_blend_type, :pattern_opacity, :pattern_scroll_x, :pattern_scroll_y,
+              :pattern_zoom_x, :pattern_zoom_y
+
+  def invert; @invert || false; end
+  def pattern_tile; @pattern_tile.nil? ? true : @pattern_tile; end
+  def pattern_blend_type; @pattern_blend_type || 0; end
+  def pattern_opacity; @pattern_opacity || 255; end
+  def pattern_scroll_x; @pattern_scroll_x || 0; end
+  def pattern_scroll_y; @pattern_scroll_y || 0; end
+  def pattern_zoom_x; @pattern_zoom_x || 1.0; end
+  def pattern_zoom_y; @pattern_zoom_y || 1.0; end
+end
+
+# Games with very much code (Pokemon Essentials: 6.4 MB of text, 29 MB
+# compiled): the sections compiled once, at the first start, and kept in
+# mkxpz-scripts.bin; from there Ruby unpacks each method only when it's
+# first called (ruby-3ds.patch: USE_LAZY_LOAD). Made again when the
+# scripts, the engine's Ruby (ruby-3ds.patch) or VERSION change.
+#   "MKXPZSB1", key (u32), then per section u32 size and the code (0: none,
+#   compiled each time); complete once renamed from .tmp. The file stays
+#   open: a section is read when one of its methods is first called
+class MkxpzScriptCache
+  VERSION = 1
+  FILE = 'mkxpz-scripts.bin'
+  MIN_BYTES = 1000 * 1024 # (the same limit: main.c, for_ruby; Changed: 680 KB, stays as it was)
+
+  def self.open(scripts_file)
+    data = File.binread(scripts_file)
+    return nil if data.bytesize < MIN_BYTES || File.exist?('mkxpz-no-cache')
+    new(Zlib.crc32("#{VERSION} #{MKXPZ_RUBY_ID} #{RUBY_DESCRIPTION}", Zlib.crc32(data)))
+  rescue StandardError => e
+    mkxpz_log("script cache: #{e.class}: #{e.message}")
+    nil
+  end
+
+  def initialize(key)
+    head = ['MKXPZSB1', key].pack('a8V')
+    if !File.exist?(FILE) || File.binread(FILE, 12) != head
+      mkxpz_log('script cache: made')
+      make(head)
+      mkxpz_restart # (only with little memory; doesn't return then)
+    end
+    @places = []
+    File.open(FILE, 'rb') do |f|
+      f.seek(12)
+      while (size = f.read(4))
+        size = size.unpack1('V')
+        @places << [f.pos, size]
+        f.seek(size, IO::SEEK_CUR)
+      end
+    end
+    raise IOError, 'cut off' if @places.size != $RGSS_SCRIPTS.size
+    raise IOError, "can't be opened" unless mkxpz_iseq_open(FILE)
+  end
+
+  # all sections compiled into the file, before any of them runs
+  def make(head)
+    File.delete(FILE) if File.exist?(FILE)
+    File.open("#{FILE}.tmp", 'wb') do |out|
+      out.write(head)
+      $RGSS_SCRIPTS.each_with_index do |s, i|
+        Graphics.mkxpz_startup(0.4 + 0.4 * i / $RGSS_SCRIPTS.size) if i % 4 == 0
+        name = s[1].to_s.force_encoding(Encoding::UTF_8)
+        file = name.empty? ? "Section#{i}" : name
+        text = mkxpz_section_text(i)
+        code = begin
+          text.empty? ? '' : RubyVM::InstructionSequence.compile(text, file, file).to_binary
+        rescue SyntaxError
+          '' # (mkxpz_run_scripts evals it, with its repairs)
+        end
+        out.write([code.bytesize].pack('V'), code)
+      end
+    end
+    File.rename("#{FILE}.tmp", FILE)
+    GC.start
+  end
+
+  # runs section i; false: not in the cache (empty, or doesn't compile)
+  def run(i)
+    at, size = @places[i]
+    return false if size == 0
+    mkxpz_iseq_load(at, size).eval
+    true
+  end
+end
+
 def mkxpz_run_scripts
   # no Ruby warnings, as in RPG Maker's player (after a reset that runs the
   # scripts again, "already initialized constant" for each of them)
   $VERBOSE = nil
   $RGSS_SCRIPTS = load_data($MKXPZ_SCRIPTS)
   mkxpz_widescreen_setup
-  $RGSS_SCRIPTS.each_with_index do |s, i|
-    s[3] = Zlib::Inflate.inflate(s[2]).force_encoding(Encoding::UTF_8)
-  end
   test = File.exist?('mkxpz-test.rb')
-  # section name (as Ruby reports it) -> text; nil for names used twice
+  # section name (as Ruby reports it) -> its index; nil for names used
+  # twice. The texts stay packed (unpacked when asked for): all of Pokemon
+  # Essentials' would be 6.4 MB.
   $mkxpz_sections = {}
+  $mkxpz_fixed = {}
+  $mkxpz_last_text = nil
+  cache = MkxpzScriptCache.open($MKXPZ_SCRIPTS)
   $RGSS_SCRIPTS.each_with_index do |s, i|
     name = s[1].to_s.force_encoding(Encoding::UTF_8)
     file = name.empty? ? "Section#{i}" : name
-    $mkxpz_sections[file] = $mkxpz_sections.key?(file) ? nil : s[3]
+    $mkxpz_sections[file] = $mkxpz_sections.key?(file) ? nil : i
   end
   fast = true
+  trace = File.exist?('mkxpz-trace')
   # no "Main" section (the scripts come from files through a loader, e.g.
   # Changed): the preparations at the first Graphics.update / freeze /
   # transition instead (graphics.c), when the loader has defined everything
@@ -1275,6 +1605,9 @@ def mkxpz_run_scripts
   end
   $RGSS_SCRIPTS.each_with_index do |s, i|
     name = s[1].to_s.force_encoding(Encoding::UTF_8)
+    # Pokemon Essentials (v19 on, made for MKXP-Z): MKXP-Z's font sizes,
+    # its text offsets are made for them
+    Font.mkxpz_sdl_sizes = true if name.strip == 'Main' && defined?(Essentials::VERSION)
     if fast && name.strip == 'Main'
       mkxpz_prepare
       fast = false
@@ -1285,21 +1618,27 @@ def mkxpz_run_scripts
       test = false
     end
     file = name.empty? ? "Section#{i}" : name
+    # (tests: a file mkxpz-trace logs each section with the memory left)
+    mkxpz_log("section #{i} #{file}: mem #{Graphics.mkxpz_mem.inspect} live #{GC.stat(:heap_live_slots)}") if trace
     # (the start's loading bar: 40 % .. 100 % over the sections)
     Graphics.mkxpz_startup(0.4 + 0.6 * i / $RGSS_SCRIPTS.size) if i % 8 == 0 && Graphics.respond_to?(:mkxpz_startup)
+    next if cache && cache.run(i)
+    text = mkxpz_section_text(i)
+    next if text.empty?
     begin
-      eval(s[3], TOPLEVEL_BINDING, file)
+      eval(text, TOPLEVEL_BINDING, file)
     rescue SyntaxError => e
       # (the section itself doesn't compile: nothing of it ran yet)
       raise unless e.message.start_with?("#{file}:")
       tries = (tries || 0) + 1
-      fixed = mkxpz_ruby18_fix(s[3], e.message, file)
-      raise if fixed == s[3] || tries > 5
+      fixed = mkxpz_ruby18_fix(text, e.message, file)
+      raise if fixed == text || tries > 5
       mkxpz_log("#{file}: Ruby 1.8 syntax rewritten")
-      s[3] = fixed
-      $mkxpz_sections[file] = fixed if $mkxpz_sections[file]
+      text = fixed
+      $mkxpz_fixed[file] = fixed if $mkxpz_sections[file]
       retry
     end
+    text = nil
   end
 end
 
@@ -1540,6 +1879,8 @@ def mkxpz_prepare
   mkxpz_used_saves_setup
   mkxpz_save_screen_setup
   mkxpz_fast_setup unless File.exist?('mkxpz-no-fast')
+  mkxpz_pack_autotiles
+  mkxpz_fast_setup_essentials unless File.exist?('mkxpz-no-fast')
   mkxpz_fast_setup_pictures unless File.exist?('mkxpz-no-fast')
   mkxpz_fast_setup_interpreter unless File.exist?('mkxpz-no-fast') || File.exist?('mkxpz-no-fast-interpreter')
   mkxpz_fast_setup_gamedata_ace unless File.exist?('mkxpz-no-fast')

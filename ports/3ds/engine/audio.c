@@ -902,10 +902,41 @@ static VALUE stream_pos(int i)
 	return LONG2NUM(pos);
 }
 
-static VALUE a_bgm_play(int argc, VALUE *argv, VALUE self) { request_play(CH_BGM, argc, argv); return Qnil; }
-static VALUE a_bgm_stop(VALUE self) { request_stop(CH_BGM); return Qnil; }
-static VALUE a_bgm_fade(VALUE self, VALUE ms) { request_fade(CH_BGM, ms); return Qnil; }
-static VALUE a_bgm_pos(VALUE self) { return stream_pos(CH_BGM); }
+/* MKXP-Z's BGM tracks (an optional last argument; Pokemon Essentials v22
+ * passes it): one track here, so only track 0 (or nil, or -1: all) plays */
+static bool main_track(int argc, VALUE *argv, int at)
+{
+	if (argc <= at || NIL_P(argv[at]))
+		return true;
+	int t = num2int(argv[at]);
+	return t == 0 || t == -1;
+}
+static VALUE a_bgm_play(int argc, VALUE *argv, VALUE self)
+{
+	rb_check_arity(argc, 1, 5);
+	if (main_track(argc, argv, 4))
+		request_play(CH_BGM, argc > 4 ? 4 : argc, argv);
+	return Qnil;
+}
+static VALUE a_bgm_stop(int argc, VALUE *argv, VALUE self)
+{
+	rb_check_arity(argc, 0, 1);
+	if (main_track(argc, argv, 0))
+		request_stop(CH_BGM);
+	return Qnil;
+}
+static VALUE a_bgm_fade(int argc, VALUE *argv, VALUE self)
+{
+	rb_check_arity(argc, 1, 2);
+	if (main_track(argc, argv, 1))
+		request_fade(CH_BGM, argv[0]);
+	return Qnil;
+}
+static VALUE a_bgm_pos(int argc, VALUE *argv, VALUE self)
+{
+	rb_check_arity(argc, 0, 1);
+	return main_track(argc, argv, 0) ? stream_pos(CH_BGM) : INT2FIX(0);
+}
 static VALUE a_bgs_play(int argc, VALUE *argv, VALUE self) { request_play(CH_BGS, argc, argv); return Qnil; }
 static VALUE a_bgs_stop(VALUE self) { request_stop(CH_BGS); return Qnil; }
 static VALUE a_bgs_fade(VALUE self, VALUE ms) { request_fade(CH_BGS, ms); return Qnil; }
@@ -1052,9 +1083,9 @@ void init_audio(void)
 {
 	VALUE m = rb_define_module("Audio");
 	rb_define_module_function(m, "bgm_play", a_bgm_play, -1);
-	rb_define_module_function(m, "bgm_stop", a_bgm_stop, 0);
-	rb_define_module_function(m, "bgm_fade", a_bgm_fade, 1);
-	rb_define_module_function(m, "bgm_pos", a_bgm_pos, 0);
+	rb_define_module_function(m, "bgm_stop", a_bgm_stop, -1);
+	rb_define_module_function(m, "bgm_fade", a_bgm_fade, -1);
+	rb_define_module_function(m, "bgm_pos", a_bgm_pos, -1);
 	rb_define_module_function(m, "bgs_play", a_bgs_play, -1);
 	rb_define_module_function(m, "bgs_stop", a_bgs_stop, 0);
 	rb_define_module_function(m, "bgs_fade", a_bgs_fade, 1);

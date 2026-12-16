@@ -14,6 +14,7 @@ pid_t waitpid(pid_t pid, int *status, int options) { (void) pid; (void) status; 
 #include <string.h>
 void *mkxpz_stack_alloc(size_t l) __attribute__((weak));
 bool mkxpz_stack_free(void *a, size_t l) __attribute__((weak));
+void mkxpz_stack_note(void *p, size_t l, int add) __attribute__((weak));
 void *mmap(void *a, size_t l, int p, int f, int fd, off_t o)
 {
 	(void) a; (void) p; (void) o;
@@ -29,10 +30,14 @@ void *mmap(void *a, size_t l, int p, int f, int fd, off_t o)
 		return MAP_FAILED;
 	}
 	memset(m, 0, l);
+	if (mkxpz_stack_note)
+		mkxpz_stack_note(m, l, 1);
 	return m;
 }
 int munmap(void *a, size_t l)
 {
+	if (mkxpz_stack_note)
+		mkxpz_stack_note(a, l, 0);
 	if (!mkxpz_stack_free || !mkxpz_stack_free(a, l))
 		free(a);
 	return 0;
@@ -77,7 +82,7 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *old) { (void) how; (void
  *    failure all are set and malloc tries again.
  * 2. Still nothing: the normal heap is cut up (after a reset in Changed, a
  *    save needed a 512 KB table and the biggest free block was 227 KB:
- *    NoMemoryError on an original 3DS). Blocks of 64 KB and more then come
+ *    NoMemoryError on an original 3DS). Blocks of 16 KB and more then come
  *    from the engine's image arena (memory.c: mkxpz_big_alloc); free,
  *    realloc and malloc_usable_size know them by their address. */
 void *__real_malloc(size_t n);
@@ -92,8 +97,19 @@ void __malloc_unlock(struct _reent *r);
 void *mkxpz_big_alloc(size_t n) __attribute__((weak));
 bool mkxpz_big_free(void *p) __attribute__((weak));
 size_t mkxpz_big_size(void *p) __attribute__((weak));
+void *mkxpz_page_alloc(size_t align, size_t n) __attribute__((weak));
+bool mkxpz_page_free(void *p) __attribute__((weak));
 unsigned mkxpz_malloc_retries; /* (for the log) */
-#define BIG_MIN (64 * 1024)
+#define BIG_MIN (16 * 1024) /* (64 KB before: in Pokemon Essentials 53 KB failed with 3.4 MB free in small pieces) */
+
+/* (engine: a line in the log for a request that failed for good) */
+void mkxpz_alloc_failed(const char *what, size_t align, size_t n) __attribute__((weak));
+static void *or_log(void *p, const char *what, size_t align, size_t n)
+{
+	if (!p && mkxpz_alloc_failed)
+		mkxpz_alloc_failed(what, align, n);
+	return p;
+}
 
 static void malloc_unhide(void)
 {
@@ -120,7 +136,7 @@ void *__wrap_malloc(size_t n)
 		malloc_unhide();
 		p = __real_malloc(n);
 		if (!p)
-			p = big_alloc(n);
+			p = or_log(big_alloc(n), "malloc", 0, n);
 	}
 	return p;
 }
@@ -133,6 +149,7 @@ void *__wrap_calloc(size_t c, size_t n)
 		p = __real_calloc(c, n);
 		if (!p && n <= (size_t) -1 / c && (p = big_alloc(c * n)))
 			memset(p, 0, c * n);
+		or_log(p, "calloc", 0, c * n);
 	}
 	return p;
 }
@@ -163,6 +180,7 @@ void *__wrap_realloc(void *q, size_t n)
 				__real_free(q);
 			}
 		}
+		or_log(p, "realloc", 0, n);
 	}
 	return p;
 }
@@ -173,13 +191,18 @@ void *__wrap_memalign(size_t a, size_t n)
 	if (!p && n) {
 		malloc_unhide();
 		p = __real_memalign(a, n);
+		/* (Ruby's 16 KB object pages: 3 MB can be free without one such
+		 * aligned place) */
+		if (!p && mkxpz_page_alloc)
+			p = mkxpz_page_alloc(a, n);
+		or_log(p, "memalign", a, n);
 	}
 	return p;
 }
 
 void __wrap_free(void *p)
 {
-	if (p && mkxpz_big_free && mkxpz_big_free(p))
+	if (p && mkxpz_big_free && (mkxpz_big_free(p) || mkxpz_page_free(p)))
 		return;
 	__real_free(p);
 }

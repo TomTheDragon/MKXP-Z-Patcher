@@ -70,6 +70,29 @@ void log_only(const char *fmt, ...)
 	fflush(log_file);
 }
 
+/* (ruby-3ds.patch, compile.c: precompiled scripts read from their file
+ * when needed; boot.rb MkxpzScriptCache) */
+int mkxpz_iseq_paged_open(const char *path);
+VALUE mkxpz_iseq_load_paged(unsigned int at, unsigned int size);
+static char self_path[512], game_dir[512];
+/* (the script cache was just made: with little memory the app starts again,
+ * compiling left the memory in pieces, 7 MB less for the game) false: not
+ * needed, or not possible (no Homebrew Launcher behind it) */
+static VALUE m_restart(VALUE self)
+{
+	if (!mem_tight)
+		return Qfalse;
+	if (!menu_restart(self_path, game_dir)) {
+		log_only("restart after making the script cache: not possible here\n");
+		return Qfalse;
+	}
+	quit_now = true;
+	rb_exit(0);
+	return Qtrue;
+}
+static VALUE m_iseq_open(VALUE self, VALUE path) { return mkxpz_iseq_paged_open(StringValueCStr(path)) ? Qtrue : Qfalse; }
+static VALUE m_iseq_load(VALUE self, VALUE at, VALUE size) { return mkxpz_iseq_load_paged(NUM2UINT(at), NUM2UINT(size)); }
+
 static VALUE m_log(VALUE self, VALUE s)
 {
 	say("%s\n", StringValueCStr(s));
@@ -880,6 +903,7 @@ int main(int argc, char **argv)
 		}
 		from_menu = true;
 	}
+	snprintf(game_dir, sizeof game_dir, "%s", dir);
 	if (chdir(dir) != 0 || !has_game(".")) {
 		console_force = true;
 		printf("No game found: put it into sdmc:/mkxpz\n(with its Game.ini), or next to the .3dsx.\n");
@@ -917,9 +941,17 @@ int main(int argc, char **argv)
 	setenv("RUBY_GC_MALLOC_LIMIT_MAX", "8000000", 0);
 	setenv("RUBY_GC_OLDMALLOC_LIMIT", "4000000", 0);
 	setenv("RUBY_GC_OLDMALLOC_LIMIT_MAX", "8000000", 0);
-	/* fibers (event scripts, message boxes): 128 KB of C stack each instead
-	 * of 256 KB (Ruby's minimum on 32-bit), with the 64 KB Ruby stack */
-	setenv("RUBY_FIBER_MACHINE_STACK_SIZE", "131072", 0);
+	/* fibers (VX Ace: each event script that runs, each message box): 64 KB
+	 * of C stack (Ruby's minimum on 32-bit; its default 256 KB) and 32 KB of
+	 * Ruby stack (default 64 KB), 100 KB each with the guard page instead of
+	 * 324 KB. Silenced's cave has 96 parallel events, each keeping a fiber
+	 * while it waits: with 196 KB each they no longer fit (FiberError).
+	 * Measured (Graphics.mkxpz_stack_use) in Silenced, Dazed, Dreaming Mary
+	 * and Pocket Mirror: at most 19 KB of C stack (a message box drawing
+	 * text) and 4 KB of Ruby stack; Ruby checks both limits itself
+	 * (SystemStackError instead of running over). */
+	setenv("RUBY_FIBER_MACHINE_STACK_SIZE", "65536", 0);
+	setenv("RUBY_FIBER_VM_STACK_SIZE", "32768", 0);
 	ruby_sysinit(&argc, &argv);
 	{
 		RUBY_INIT_STACK;
@@ -947,6 +979,10 @@ int main(int argc, char **argv)
 
 		say("step: zlib\n");
 		rb_define_global_function("mkxpz_log", m_log, 1);
+		rb_define_global_const("MKXPZ_RUBY_ID", rb_str_new_cstr(RUBY_PATCH_ID));
+		rb_define_global_function("mkxpz_restart", m_restart, 0);
+		rb_define_global_function("mkxpz_iseq_open", m_iseq_open, 1);
+		rb_define_global_function("mkxpz_iseq_load", m_iseq_load, 2);
 		init_types();
 		init_font();
 		init_bitmap();
@@ -981,7 +1017,29 @@ int main(int argc, char **argv)
 			if (hog)
 				say("test: normal memory reduced to %lu KB\n", (unsigned long) (heap_free() / 1024));
 		}
-		mem_init();
+		{
+			/* (tests: a file mkxpz-arena with the arena's share in percent) */
+			int percent = 40;
+			/* very big scripts (Pokemon Essentials: 1.3 MB packed): Ruby
+			 * needs more than 60% of an original 3DS's memory */
+			size_t for_ruby = 0;
+			FILE *sf = fopen(scripts, "rb");
+			if (sf) {
+				fseek(sf, 0, SEEK_END);
+				if (ftell(sf) >= 1000 * 1024)
+					for_ruby = 36 * 1024 * 1024;
+				fclose(sf);
+			}
+			FILE *af = fopen("mkxpz-arena", "r");
+			if (af) {
+				if (fscanf(af, "%d", &percent) != 1 || percent < 5 || percent > 60)
+					percent = 40;
+				fclose(af);
+				for_ruby = 0;
+				say("test: %d%% of the heap for images\n", percent);
+			}
+			mem_init(percent, for_ruby);
+		}
 		if (!audio_start())
 			say("No sound: the DSP firmware is missing (run \"DSP1\" once: sdmc:/3ds/dspfirm.cdc)\n");
 		init_graphics();

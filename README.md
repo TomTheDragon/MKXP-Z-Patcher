@@ -60,14 +60,15 @@ mkxp-z settings, key bindings and shaders stay).
   "<game> (3DS)" next to the game folder: the homebrew app `MKXP-Z 3DS.3dsx`
   (ports/3ds, carried in the patcher: nothing to build) and the game in
   `mkxpz/<game>/`, converted for the 3DS by the patcher itself (images to
-  LZ4-packed textures, sound to DSP-ADPCM, MIDI rendered with an installed
-  SoundFont, an RGSS archive unpacked, everything in one `Game.data`; no
+  LZ4-packed textures, sound to DSP-ADPCM, MIDI rendered with the game's own
+  or an installed SoundFont, an RGSS archive unpacked, everything in one `Game.data`; no
   other tools needed, on Windows too). Copy its `3ds` and `mkxpz` folders to
   the SD card's top and start "MKXP-Z 3DS" in the Homebrew Launcher (custom
   firmware: Luma3DS): it lists the games in `sdmc:/mkxpz/`. In 3D with the
   slider; settings with START (text size, screen modes, frame skip...).
   `--3ds-keep-audio` leaves the sound as it is, `--soundfont FILE` picks the
-  SoundFont.
+  SoundFont. Pokemon Essentials v22 works in the emulator (its first start
+  takes about a minute: the scripts are prepared once).
 - **Game analysis:** RGSS version, encrypted archives, fonts the game asks for
   (with a CJK fallback font when its text needs one), MIDI music (SoundFont),
   RTP, Win32API use, Steam versions.

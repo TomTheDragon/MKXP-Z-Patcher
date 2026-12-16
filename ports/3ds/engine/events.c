@@ -164,6 +164,86 @@ static VALUE fast_install_events_vx(VALUE self, VALUE klass)
 	return Qtrue;
 }
 
+/* RPG Maker XP's standard Game_Event#refresh: the conditions inline (no
+ * conditions_met?), switches and variables only up to ID 5000; when the
+ * page found is the one the event has, it returns there; else (and for
+ * values it doesn't handle) the Ruby method does all of it. Middens: 247
+ * events refreshed whenever a parallel event sets a switch. */
+static int conditions_met_xp(VALUE self, VALUE event, VALUE page, const Globals *g)
+{
+	VALUE c = IV(page, iv_condition);
+	if (!RB_TYPE_P(c, T_OBJECT))
+		return -1;
+	VALUE ids[2] = { RTEST(IV(c, iv_switch1_valid)) ? IV(c, iv_switch1_id) : Qundef,
+	                 RTEST(IV(c, iv_switch2_valid)) ? IV(c, iv_switch2_id) : Qundef };
+	for (int i = 0; i < 2; i++) {
+		if (ids[i] == Qundef)
+			continue;
+		/* $game_switches[id] == false: next */
+		if (!FIXNUM_P(ids[i]))
+			return -1;
+		long id = FIX2LONG(ids[i]);
+		VALUE v = id <= 5000 ? rb_ary_entry(g->sw, id) : Qnil;
+		if (!RTEST(v))
+			return 0;
+	}
+	if (RTEST(IV(c, iv_variable_valid))) {
+		/* $game_variables[id] < value: next */
+		VALUE id = IV(c, iv_variable_id), want = IV(c, iv_variable_value);
+		if (!FIXNUM_P(id))
+			return -1;
+		VALUE v = FIX2LONG(id) <= 5000 ? rb_ary_entry(g->var, FIX2LONG(id)) : Qnil;
+		if (NIL_P(v))
+			v = INT2FIX(0);
+		if (!FIXNUM_P(v) || !FIXNUM_P(want))
+			return -1;
+		if (FIX2LONG(v) < FIX2LONG(want))
+			return 0;
+	}
+	if (RTEST(IV(c, iv_self_switch_valid))) {
+		/* $game_self_switches[[@map_id, @event.id, ch]] != true: next */
+		VALUE key = rb_ary_new_from_args(3, IV(self, iv_map_id), IV(event, iv_id), IV(c, iv_self_switch_ch));
+		if (rb_hash_lookup2(g->self_sw, key, Qnil) != Qtrue)
+			return 0;
+	}
+	return 1;
+}
+
+static VALUE fast_refresh_xp(VALUE self)
+{
+	Globals g;
+	if (!fast_ok(self, K_EVENT) || !globals(&g))
+		return rb_funcall(self, id_slow_refresh, 0);
+	VALUE new_page = Qnil;
+	if (!RTEST(IV(self, iv_erased))) {
+		VALUE event = IV(self, iv_event);
+		VALUE pages = RB_TYPE_P(event, T_OBJECT) ? IV(event, iv_pages) : Qnil;
+		if (!RB_TYPE_P(pages, T_ARRAY))
+			return rb_funcall(self, id_slow_refresh, 0);
+		for (long i = RARRAY_LEN(pages) - 1; i >= 0; i--) {
+			VALUE page = RARRAY_AREF(pages, i);
+			int met = RB_TYPE_P(page, T_OBJECT) ? conditions_met_xp(self, event, page, &g) : -1;
+			if (met < 0)
+				return rb_funcall(self, id_slow_refresh, 0);
+			if (met) {
+				new_page = page;
+				break;
+			}
+		}
+	}
+	/* (new_page == @page: RPG pages compare by identity) */
+	if (new_page == IV(self, iv_page))
+		return Qnil;
+	return rb_funcall(self, id_slow_refresh, 0);
+}
+
+static VALUE fast_install_events_xp(VALUE self, VALUE klass)
+{
+	(void) self;
+	rb_define_method(klass, "refresh", fast_refresh_xp, 0);
+	return Qtrue;
+}
+
 /* (tests: the page the C code finds, to compare with find_proper_page) */
 static VALUE fast_find_page(VALUE self)
 {
@@ -1160,6 +1240,7 @@ void init_events(void)
 	I(iv_self_switch_valid, "@self_switch_valid"); I(iv_self_switch_ch, "@self_switch_ch");
 	I(iv_item_valid, "@item_valid"); I(iv_actor_valid, "@actor_valid");
 	rb_define_global_function("mkxpz_fast_install_events_vx", fast_install_events_vx, 1);
+	rb_define_global_function("mkxpz_fast_install_events_xp", fast_install_events_xp, 1);
 	I(id_clear_starting, "clear_starting"); I(id_setup_ev, "setup"); I(id_check_auto, "check_event_trigger_auto");
 	rb_define_global_function("mkxpz_fast_install_events", fast_install_events, 1);
 	I(id_slow_on_screen, "mkxpz_slow_on_screen"); I(iv_width, "@width"); I(iv_height, "@height");

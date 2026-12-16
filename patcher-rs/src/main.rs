@@ -43,8 +43,9 @@ Options:
   --3ds               make a Nintendo 3DS version (MKXP-Z 3DS, for the Homebrew
                       Launcher) in a folder next to the game, \"<game> (3DS)\":
                       copy its \"3ds\" and \"mkxpz\" folders to the SD card's top.
-                      Images and sound are converted for the 3DS (MIDI with an
-                      installed SoundFont); the game folder stays as it is
+                      Images and sound are converted for the 3DS (MIDI with the
+                      game's own or an installed SoundFont); the game folder
+                      stays as it is
   --3ds-keep-audio    with --3ds: leave the sound as it is (slower on the 3DS)
   --soundfont FILE    with --3ds: the SoundFont (.sf2) for MIDI music
   --check             only analyze the game and print the report

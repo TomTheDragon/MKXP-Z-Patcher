@@ -214,10 +214,15 @@ static int sized_px, sized_xs, sized_sxp;
  * the letters' cell (win ascent + descent), not of the em square; the em
  * then is smaller (e.g. Changed's Source Han Sans at 25: 18 pixels; ours
  * was 25, and long lines didn't fit into the text box) */
+static bool sdl_sizes; /* Font.mkxpz_sdl_sizes: sizes as MKXP-Z takes them */
 static int windows_ppem(FT_Face face, int height)
 {
 	if (!FT_IS_SCALABLE(face) || height <= 0)
 		return height;
+	/* (games made for MKXP-Z, e.g. Pokemon Essentials v19+, place their text
+	 * for its sizes: SDL_ttf with 0.9 x the size as the point size) */
+	if (sdl_sizes)
+		return height * 9 / 10 > 0 ? height * 9 / 10 : 1;
 	TT_OS2 *os2 = FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
 	TT_HoriHeader *hh = FT_Get_Sfnt_Table(face, FT_SFNT_HHEA);
 	long units = 0;
@@ -257,7 +262,10 @@ static const Metrics *metrics_of(FT_Face face, int size)
 	m->face = face;
 	m->size = size;
 	m->asc = (int) (face->size->metrics.ascender >> 6);
-	m->desc = (int) (-face->size->metrics.descender >> 6);
+	/* (some fonts give the descender as a positive number, e.g. Pokemon
+	 * Essentials' "Power Green": the letters' bottoms were cut off) */
+	long desc = face->size->metrics.descender;
+	m->desc = (int) ((desc < 0 ? -desc : desc) >> 6);
 	return m;
 }
 
@@ -473,8 +481,21 @@ void font_text_size(VALUE font, VALUE str, int *w, int *h)
 			*w += g->advance;
 	}
 	const Metrics *mt = metrics_of(face, size);
-	if (mt->asc + mt->desc > *h)
+	if (mt->asc + mt->desc > *h || sdl_sizes)
 		*h = mt->asc + mt->desc;
+}
+
+/* Font.mkxpz_sdl_sizes = true: font sizes as MKXP-Z takes them (boot.rb,
+ * for Pokemon Essentials); letters rendered again */
+static VALUE font_set_sdl_sizes(VALUE self, VALUE v)
+{
+	if (RTEST(v) != sdl_sizes) {
+		sdl_sizes = RTEST(v);
+		glyphs_clear();
+		memset(metrics, 0, sizeof metrics);
+		sized_face = NULL;
+	}
+	return v;
 }
 
 static Color font_color(VALUE font, const char *ivar, Color dflt)
@@ -599,4 +620,5 @@ void init_font(void)
 	/* the class is defined in boot.rb; this adds Font.exist? */
 	cFont = rb_define_class("Font", rb_cObject);
 	rb_define_singleton_method(cFont, "exist?", font_exist, 1);
+	rb_define_singleton_method(cFont, "mkxpz_sdl_sizes=", font_set_sdl_sizes, 1);
 }

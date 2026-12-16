@@ -16,6 +16,7 @@ enum { K_DOWN = 2, K_LEFT = 4, K_RIGHT = 6, K_UP = 8, K_A = 11, K_B = 12, K_C = 
 
 static u32 now, before;
 static int held_frames[K_MAX];
+static int held_before[K_MAX]; /* (held_frames of the frame before) */
 static bool reset_requested;
 
 static u32 keys_for(int k)
@@ -91,6 +92,7 @@ void input_poll(void)
 	}
 	for (int k = 0; k < K_MAX; k++) {
 		u32 m = keys_for(k);
+		held_before[k] = held_frames[k];
 		held_frames[k] = m && (now & m) ? held_frames[k] + 1 : 0;
 	}
 }
@@ -146,6 +148,12 @@ static VALUE i_repeat(VALUE self, VALUE k)
 	int n = held_frames[key_of(k)];
 	return n == 1 || (n > 24 && (n - 24) % 6 == 0) ? Qtrue : Qfalse;
 }
+/* (Input::Controller in boot.rb: let go of since the frame before) */
+static VALUE i_released(VALUE self, VALUE k)
+{
+	int i = key_of(k);
+	return i && !held_frames[i] && held_before[i] ? Qtrue : Qfalse;
+}
 static VALUE i_dir4(VALUE self)
 {
 	static const int order[] = { K_DOWN, K_LEFT, K_RIGHT, K_UP };
@@ -175,6 +183,11 @@ void init_input(void)
 	rb_define_module_function(m, "repeat?", i_repeat, 1);
 	rb_define_module_function(m, "dir4", i_dir4, 0);
 	rb_define_module_function(m, "dir8", i_dir8, 0);
+	/* (the same under names games don't replace: boot.rb's Input::Controller) */
+	rb_define_module_function(m, "mkxpz_press?", i_press, 1);
+	rb_define_module_function(m, "mkxpz_trigger?", i_trigger, 1);
+	rb_define_module_function(m, "mkxpz_repeat?", i_repeat, 1);
+	rb_define_module_function(m, "mkxpz_released?", i_released, 1);
 	static const struct { const char *name; int k; } c[] = {
 		{ "DOWN", K_DOWN }, { "LEFT", K_LEFT }, { "RIGHT", K_RIGHT }, { "UP", K_UP },
 		{ "A", K_A }, { "B", K_B }, { "C", K_C }, { "X", K_X }, { "Y", K_Y }, { "Z", K_Z },

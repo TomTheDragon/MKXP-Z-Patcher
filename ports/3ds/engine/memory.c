@@ -5,7 +5,8 @@
  * in total, but no single 0.9 MB block for a picture (seen on a real
  * original 3DS: "failed to create bitmap (544x416)"). So pixel buffers of
  * 64 KB and more get an arena that is taken from the heap once at startup
- * (40%: about 15 MB on an original 3DS) and holds nothing else: freed
+ * (40%: about 15 MB on an original 3DS; for games with very big scripts
+ * from the graphics memory instead: mem_init) and holds nothing else: freed
  * images leave holes that merge again, and Ruby can't fill them with small
  * objects. When the arena is full, images not used lately let go of their
  * pixels (bitmap.c: mem_release) until the new one fits; only then does a
@@ -58,21 +59,33 @@ size_t heap_free(void)
 }
 
 /* the arena: a share of the free heap (once, after Ruby has started) */
-void mem_init(void)
+bool mem_tight;
+#define LINEAR_ARENA (7u * 1024 * 1024)
+void mem_init(int percent, size_t for_ruby)
 {
 	size_t total = heap_free();
-	size_t want = total / 100 * 40;
+	size_t want = total / 100 * percent;
 	if (want > 48u * 1024 * 1024)
 		want = 48u * 1024 * 1024;
 	want &= ~(GRAIN - 1);
-	while (want >= 2u * 1024 * 1024 && !(arena = memalign(GRAIN, want)))
+	/* a game whose scripts need most of the normal memory: the arena from
+	 * the graphics memory (18 MB free; Pokemon Essentials' textures take
+	 * 3 to 8 MB of it), all of the normal memory for Ruby */
+	const char *where = "";
+	if (for_ruby && total - want < for_ruby && linearSpaceFree() >= LINEAR_ARENA + 8u * 1024 * 1024 &&
+	    (arena = linearMemAlign(LINEAR_ARENA, GRAIN))) {
+		want = LINEAR_ARENA;
+		mem_tight = true;
+		where = " (graphics memory)";
+	}
+	while (!arena && want >= 2u * 1024 * 1024 && !(arena = memalign(GRAIN, want)))
 		want -= 1024 * 1024;
 	if (!arena)
 		return;
 	arena_size = want;
 	holes[0] = (Range) { (u32) arena, (u32) want };
 	nholes = 1;
-	log_only("memory: %lu KB for images, %lu KB for the rest\n", (unsigned long) (want / 1024),
+	log_only("memory: %lu KB for images%s, %lu KB for the rest\n", (unsigned long) (want / 1024), where,
 	         (unsigned long) (heap_free() / 1024));
 }
 
@@ -94,6 +107,15 @@ size_t mem_arena_free(void)
 	for (int i = 0; i < nholes; i++)
 		n += holes[i].n;
 	return n;
+}
+
+/* would a pixel buffer of this size fit without letting go of others? */
+bool mem_arena_fits(size_t bytes)
+{
+	for (int i = 0; i < nholes; i++)
+		if (holes[i].n >= bytes)
+			return true;
+	return false;
 }
 
 static bool in_arena(const void *p)
@@ -275,6 +297,83 @@ size_t mkxpz_big_size(void *q)
 	return q && in_arena_big(q) ? *(size_t *) ((char *) q - BIG_HEAD) : 0;
 }
 
+/* Ruby's object pages (16 KB, aligned to 16 KB), when the normal heap has no
+ * such place: from the arena, at the top end like the other blocks that
+ * stay; marked by their place in it */
+#define PAGE_16K 16384u
+static u32 page_marks[(48u * 1024 * 1024 / PAGE_16K + 32) / 32];
+static u32 page_no(const void *p) { return (u32) p / PAGE_16K - (u32) arena / PAGE_16K; }
+
+static void *page_take(void)
+{
+	int best = -1;
+	u32 at = 0;
+	for (int i = 0; i < nholes; i++) {
+		if (holes[i].n < PAGE_16K)
+			continue;
+		u32 a = (holes[i].a + holes[i].n - PAGE_16K) & ~(PAGE_16K - 1);
+		if (a >= holes[i].a && (best < 0 || a > at)) {
+			best = i;
+			at = a;
+		}
+	}
+	if (best < 0)
+		return NULL;
+	u32 before = at - holes[best].a, after = holes[best].a + holes[best].n - at - PAGE_16K;
+	if (before && after && nholes == (int) (sizeof holes / sizeof holes[0]))
+		return NULL;
+	if (before) {
+		holes[best].n = before;
+		if (after)
+			holes[nholes++] = (Range) { at + PAGE_16K, after };
+	} else if (after) {
+		holes[best] = (Range) { at + PAGE_16K, after };
+	} else {
+		holes[best] = holes[--nholes];
+	}
+	mem_px_maps++;
+	mem_px_bytes += PAGE_16K;
+	return (void *) at;
+}
+
+void *mkxpz_page_alloc(size_t align, size_t n)
+{
+	static bool busy;
+	if (!arena || busy || align != PAGE_16K || n > PAGE_16K || threadGetCurrent() != NULL)
+		return NULL;
+	busy = true;
+	void *p = page_take();
+	for (int tries = 0; !p && tries < 256 && mem_release(PAGE_16K, true); tries++)
+		p = page_take();
+	busy = false;
+	if (p)
+		page_marks[page_no(p) / 32] |= 1u << (page_no(p) % 32);
+	return p;
+}
+
+bool mkxpz_page_free(void *p)
+{
+	if (!in_arena(p) || ((u32) p & (PAGE_16K - 1)) || !(page_marks[page_no(p) / 32] >> (page_no(p) % 32) & 1))
+		return false;
+	page_marks[page_no(p) / 32] &= ~(1u << (page_no(p) % 32));
+	arena_give(p, PAGE_16K);
+	return true;
+}
+
+/* (ruby-compat: an allocation failed for good; the first few are logged) */
+void mkxpz_alloc_failed(const char *what, size_t align, size_t n)
+{
+	static int noted;
+	static bool busy;
+	if (busy || noted >= 12 || threadGetCurrent() != NULL)
+		return;
+	busy = true;
+	noted++;
+	log_only("%s failed: %lu bytes (aligned %lu), %lu KB free, arena %lu KB free\n", what, (unsigned long) n,
+	         (unsigned long) align, (unsigned long) (heap_free() / 1024), (unsigned long) (mem_arena_free() / 1024));
+	busy = false;
+}
+
 /* Ruby's fiber stacks (ruby-compat's mmap; each ~196 KB, event scripts and
  * message boxes run in fibers): from the arena too. In the heap they once
  * found no free block that big after a long play (FiberError). */
@@ -288,6 +387,50 @@ void *mkxpz_stack_alloc(size_t bytes)
 	if (p)
 		mem_stack_bytes += ROUND(bytes);
 	return p;
+}
+
+/* (tests) the fiber stacks there are, wherever they came from (compat.c
+ * notes them): how deep their C and Ruby stacks have ever gone. A new
+ * stack is all zeros and Ruby doesn't clear one it hands out again, so
+ * the untouched zeros show the most used. */
+static struct { char *p; size_t n; } stk_seen[128];
+void mkxpz_stack_note(void *p, size_t n, int add)
+{
+	for (int i = 0; i < 128; i++) {
+		if (add ? stk_seen[i].p == NULL : stk_seen[i].p == p) {
+			stk_seen[i].p = add ? p : NULL;
+			stk_seen[i].n = n;
+			return;
+		}
+	}
+}
+/* stride, vm stack size (Ruby's): [stacks, most C stack used, most Ruby stack used] in bytes */
+void mkxpz_stack_use(size_t stride, size_t vm, unsigned out[3])
+{
+	out[0] = out[1] = out[2] = 0;
+	for (int i = 0; i < 128; i++) {
+		if (!stk_seen[i].p)
+			continue;
+		for (size_t off = 0; off + stride <= stk_seen[i].n; off += stride) {
+			char *base = stk_seen[i].p + off;
+			char *m = base + 4096, *v = base + stride - vm;
+			size_t z = 0;
+			while (m + z < v && m[z] == 0)
+				z++;
+			size_t mu = (size_t) (v - m) - z;
+			size_t run = 0, best = 0;
+			for (size_t k = 0; k < vm; k++) {
+				run = v[k] == 0 ? run + 1 : 0;
+				if (run > best)
+					best = run;
+			}
+			out[0]++;
+			if (mu > out[1])
+				out[1] = (unsigned) mu;
+			if (vm - best > out[2])
+				out[2] = (unsigned) (vm - best);
+		}
+	}
 }
 
 bool mkxpz_stack_free(void *p, size_t bytes)

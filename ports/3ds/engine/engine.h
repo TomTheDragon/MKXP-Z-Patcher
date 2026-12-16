@@ -71,11 +71,13 @@ typedef struct Bitmap_ {
 	unsigned opaque_ver;  /* bitmap_opaque: for version opaque_ver - 1 */
 	bool opaque;
 	/* a big .mkxi's compressed data and its blocks' offsets (random access:
-	 * bitmap_read_rows); lz_tried: not again after a failure */
+	 * bitmap_read_rows); lz_tried: not again after a failure; a tiled one
+	 * too big to keep: lz NULL, only the table (tiles read from the file) */
 	unsigned char *lz;
 	uint32_t *blk;
 	int nblk, blk_max;
 	bool lz_tried;
+	bool packed;     /* drawn by the game, then packed in memory (Bitmap#mkxpz_pack): lz is all there is, no file */
 	bool whole;      /* texture in one piece (a tilemap uses it) */
 	unsigned char tex_fmt; /* the texture format the file says fits exactly (0 RGBA8; convert-images.py) */
 	int mkxi_version; /* (of the kept data: 1 rows, 2 tiles of blk_max; blk: offset, length pairs) */
@@ -154,7 +156,9 @@ void *px_alloc(size_t bytes, bool zero);
 void *px_alloc_at(size_t bytes, bool zero, bool keep); /* keep: from the arena's top */
 void px_free(void *p, size_t bytes);
 bool px_in_arena(const void *p);
-void mem_init(void);
+void mem_init(int percent, size_t for_ruby); /* for_ruby: what the rest should keep at least */
+bool mem_arena_fits(size_t bytes);
+extern bool mem_tight; /* little memory for big scripts: the arena is in the graphics memory */
 void mem_tell_ruby(void); /* (at safe points: may run Ruby's garbage collector) */
 size_t mem_arena_free(void);
 size_t mem_largest_free(void);
@@ -271,6 +275,7 @@ struct Element {
 	VALUE viewport;   /* Viewport or nil */
 	bool is_viewport;
 	int z_offset;     /* tilemap layers above characters */
+	const bool *shown; /* sprites: their visible (false: left out before sorting) */
 	const int *sort_y; /* sprites: their y (same z: the lower one in front, as in RGSS2/3) */
 	signed char layer; /* 3D: -1 behind the screen (planes: parallax), 1 in front (windows), 0 as its viewport */
 	bool wide;        /* mkxpz_wide: may use the screen's sides (gpu_margin) */
@@ -408,6 +413,7 @@ extern unsigned bitmaps_created;
 void status_line(const char *text); /* main.c: the bottom screen's first line */
 void say(const char *fmt, ...);
 bool menu_pick(char *dir, size_t n); /* menu.c: the game list; false: quit */
+bool menu_restart(const char *self, const char *dir); /* menu.c: this app again with the same game */
 bool menu_relaunch(const char *self); /* menu.c: the list again after this app quits */
 extern int menu_games;      /* menu.c: games in the list (1: started at once) */
 bool menu_ask(bool error);            /* menu.c: after a game: true = back to the list */

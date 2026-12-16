@@ -427,15 +427,51 @@ static void bottom_help(int sel)
 	}
 }
 
+/* the app was started again by a game (menu_restart): that game's place in
+ * the list, else -1. Once: the note is deleted */
+#define RESTART_NOTE GAMES_DIR "/restart.tmp"
+static int restart_game(void)
+{
+	char want[512] = "";
+	FILE *f = fopen(RESTART_NOTE, "r");
+	if (!f)
+		return -1;
+	if (!fgets(want, sizeof want, f))
+		want[0] = 0;
+	fclose(f);
+	remove(RESTART_NOTE);
+	for (int i = 0; i < ngames; i++)
+		if (!strcmp(games[i].dir, want))
+			return i;
+	return -1;
+}
+
+/* this app again with the same game, once it exits; false: not possible */
+bool menu_restart(const char *self, const char *dir)
+{
+	if (!menu_relaunch(self))
+		return false;
+	FILE *f = fopen(RESTART_NOTE, "w");
+	if (f) {
+		fputs(dir, f);
+		fclose(f);
+	}
+	return true;
+}
+
 /* the list; the chosen game's folder into dir (false: quit) */
 bool menu_pick(char *dir, size_t n)
 {
 	scan_games();
 	menu_games = ngames;
-	if (ngames == 1) {
-		/* (only one game: started at once) */
-		snprintf(dir, n, "%s", games[0].dir);
-		free(games[0].icon);
+	int at_once = ngames == 1 ? 0 : restart_game();
+	if (at_once >= 0) {
+		/* (only one game, or a restart: started at once) */
+		snprintf(dir, n, "%s", games[at_once].dir);
+		for (int i = 0; i < ngames; i++)
+			if (i != at_once)
+				free(games[i].icon);
+		free(games[at_once].icon);
 		free(games);
 		games = NULL;
 		ngames = 0;

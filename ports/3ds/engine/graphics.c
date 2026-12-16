@@ -674,8 +674,18 @@ static VALUE g_try_malloc(VALUE self, VALUE n)
 	return r;
 }
 
+void mkxpz_stack_use(size_t stride, size_t vm, unsigned out[3]);
+static VALUE g_stack_use(VALUE self, VALUE stride, VALUE vm)
+{
+	(void) self;
+	unsigned o[3];
+	mkxpz_stack_use(NUM2ULONG(stride), NUM2ULONG(vm), o);
+	return rb_ary_new_from_args(3, UINT2NUM(o[0]), UINT2NUM(o[1]), UINT2NUM(o[2]));
+}
+
 void init_graphics(void)
 {
+	rb_define_module_function(rb_define_module("Graphics"), "mkxpz_stack_use", g_stack_use, 2);
 	rb_define_module_function(rb_define_module("Graphics"), "mkxpz_try_malloc", g_try_malloc, 1);
 	rb_define_module_function(rb_define_module("Graphics"), "mkxpz_mem", g_mem, 0);
 	alloc_screen(rgss_version >= 2 ? 544 : 640, rgss_version >= 2 ? 416 : 480);

@@ -44,7 +44,7 @@ pub struct Options {
     /// leave the sound as it is (the engine plays Ogg, WAV, MP3 itself,
     /// slower than .mkxa)
     pub keep_audio: bool,
-    /// a SoundFont for rendering MIDI music; None: an installed one
+    /// a SoundFont for rendering MIDI music; None: the game's own, or an installed one
     pub soundfont: Option<PathBuf>,
     /// where "<game> (3DS)" goes (default: next to the game folder)
     pub out_parent: Option<PathBuf>,
@@ -203,11 +203,21 @@ pub fn create(game_dir: &Path, o: &Options, log: &dyn Fn(String)) -> Result<Path
     }
     log(format!("3DS: images: {} KB -> {} KB", before / 1024, after / 1024));
     if !o.keep_audio {
-        let soundfont = o.soundfont.clone().or_else(|| crate::plan::find_soundfonts().into_iter().next());
-        let synth_font = soundfont.as_ref().and_then(|p| {
+        // (chosen, else the game's own next to its Game.ini (games made for
+        // MKXP-Z, e.g. Pokemon Essentials), else an installed one; the first
+        // that can be read)
+        let own = files.iter().filter(|(k, _)| !k.contains('/') && k.ends_with(".sf2"))
+            .filter_map(|(_, it)| match &it.src { Src::File(p) => Some(p.clone()), _ => None });
+        let candidates: Vec<PathBuf> = match &o.soundfont {
+            Some(p) => vec![p.clone()],
+            None => own.chain(crate::plan::find_soundfonts()).collect(),
+        };
+        let synth_font = candidates.iter().find_map(|p| {
             let mut f = std::fs::File::open(p).ok()?;
             rustysynth::SoundFont::new(&mut f).ok().map(std::sync::Arc::new)
         });
+        // (the 3DS engine plays no MIDI itself: not needed there)
+        files.retain(|k, _| k.contains('/') || !k.ends_with(".sf2"));
         let audio_keys: Vec<String> = files.iter()
             .filter(|(k, _)| k.starts_with("audio/") && AUDIO_EXT.contains(&ext_of(k).as_str()))
             .map(|(k, _)| k.clone()).collect();

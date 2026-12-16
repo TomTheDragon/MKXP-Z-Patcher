@@ -103,9 +103,13 @@ with open(sys.argv[2], 'w') as o:
 PY
 # the fallback font (mkxp-z's Liberation Sans)
 cp "$(dirname "$RUBY_SRC")/../assets/liberation.ttf" "$E/romfs/fonts/" 2>/dev/null || true
+# (which Ruby this is: the script cache, boot.rb MkxpzScriptCache, is made
+# again when it changes)
+RUBY_PATCH_ID=$(sha256sum "$HERE/ruby-3ds.patch" | cut -c1-16)
 OBJS=""
 for f in main types bitmap font scene window graphics input gpu tilemap audio settings files memory profile rbinternal events battery pack movie menu; do
     arm-none-eabi-gcc $CF -O2 -Wall -Wno-unused-parameter -include mkxpz-3ds-compat.h -I"$E" \
+        -DRUBY_PATCH_ID="\"$RUBY_PATCH_ID\"" \
         -I"$R/.ext/include/arm-eabi" -I"$RS/include" -I"$DEVKITPRO/portlibs/3ds/include" \
         -I"$DEVKITPRO/portlibs/3ds/include/freetype2" $( [ $f = rbinternal ] && echo "-I$RS -I$R" ) \
         -c "$HERE/engine/$f.c" -o "$E/$f.o"

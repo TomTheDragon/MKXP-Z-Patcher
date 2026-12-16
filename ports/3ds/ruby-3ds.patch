@@ -21,18 +21,23 @@
  static struct sigaction old_sigsegv_handler;
 --- a/cont.c
 +++ b/cont.c
-@@ -59,7 +59,11 @@
+@@ -56,8 +56,16 @@
+ // Defined in `coroutine/$arch/Context.h`:
+ #ifdef COROUTINE_LIMITED_ADDRESS_SPACE
+ #define FIBER_POOL_ALLOCATION_FREE
++#ifdef __3DS__
++/* MKXP-Z 3DS: little memory, in pieces: fiber stacks (~196 KB each) in
++ * blocks of 4 at most, which fit between other things and are given back
++ * once unused */
++#define FIBER_POOL_INITIAL_SIZE 4
++#define FIBER_POOL_ALLOCATION_MAXIMUM_SIZE 4
++#else
  #define FIBER_POOL_INITIAL_SIZE 8
  #define FIBER_POOL_ALLOCATION_MAXIMUM_SIZE 32
- #else
-+#ifdef __3DS__
-+#define FIBER_POOL_INITIAL_SIZE 4 /* MKXP-Z 3DS: little memory */
-+#else
- #define FIBER_POOL_INITIAL_SIZE 32
 +#endif
+ #else
+ #define FIBER_POOL_INITIAL_SIZE 32
  #define FIBER_POOL_ALLOCATION_MAXIMUM_SIZE 1024
- #endif
- 
 --- a/thread_pthread.c	2026-11-21 00:59:35.490323509 +0100
 +++ b/thread_pthread.c	2026-11-21 00:59:35.493912565 +0100
 @@ -961,6 +961,11 @@
@@ -421,3 +426,179 @@
  	v = r_leave(v, arg, partial);
  	break;
  
+--- a/compile.c
++++ b/compile.c
+@@ -347,7 +347,10 @@
+ #define IS_LABEL(link) ((link)->type == ISEQ_ELEMENT_LABEL)
+ #define IS_ADJUST(link) ((link)->type == ISEQ_ELEMENT_ADJUST)
+ #define IS_TRACE(link) ((link)->type == ISEQ_ELEMENT_TRACE)
+-#define IS_INSN_ID(iobj, insn) (INSN_OF(iobj) == BIN(insn))
++/* (3DS: an element that isn't an instruction is none; optimize_checktype
++ * asked an ADJUST, whose label pointer's lowest byte then was compared:
++ * devkitARM's enums are one byte, and 0x3c is "jump") */
++#define IS_INSN_ID(iobj, insn) (IS_INSN((LINK_ELEMENT *)(iobj)) && INSN_OF(iobj) == BIN(insn))
+ #define IS_NEXT_INSN_ID(link, insn) \
+     ((link)->next && IS_INSN((link)->next) && IS_INSN_ID((link)->next, insn))
+ 
+@@ -10676,6 +10679,11 @@
+     rb_iseq_t *iseq;
+     VALUE str;
+     struct ibf_load_buffer *current_buffer;
++    /* (3DS: mkxpz_iseq_load_paged) the code's place in the cache file; it's
++     * in memory (global_buffer.buff) only while methods are unpacked */
++    unsigned int paged_at, paged_size;
++    int paged_busy;
++    struct ibf_load *paged_next;
+ };
+ 
+ struct pinned_list {
+@@ -12733,10 +12741,80 @@
+     return (const ibf_offset_t *)(load->global_buffer.buff + load->header->iseq_list_offset);
+ }
+ 
++/* (3DS) precompiled scripts stay in their file (Pokemon Essentials: 9 MB):
++ * a section is read when one of its methods is first called; the last ones
++ * used stay, PAGED_MAX bytes together */
++#define PAGED_MAX (384 * 1024)
++static FILE *paged_file;
++static struct ibf_load *paged_first; /* in memory, last used first */
++static size_t paged_bytes;
++unsigned int mkxpz_paged_reads;
++
++static void
++paged_out(struct ibf_load *load)
++{
++    struct ibf_load **p;
++    if (!load->paged_size || !load->global_buffer.buff) return;
++    for (p = &paged_first; *p; p = &(*p)->paged_next) {
++        if (*p == load) {
++            *p = load->paged_next;
++            break;
++        }
++    }
++    free((void *)load->global_buffer.buff);
++    load->global_buffer.buff = NULL;
++    load->header = NULL;
++    paged_bytes -= load->paged_size;
++}
++
++static void
++paged_in(struct ibf_load *load)
++{
++    char *buff;
++    struct ibf_load **p;
++    if (!load->paged_size) return;
++    if (load->global_buffer.buff) {
++        for (p = &paged_first; *p && *p != load; p = &(*p)->paged_next);
++        if (*p) *p = load->paged_next;
++        load->paged_next = paged_first;
++        paged_first = load;
++        return;
++    }
++    while (paged_bytes && paged_bytes + load->paged_size > PAGED_MAX) {
++        struct ibf_load *l, *last = NULL;
++        for (l = paged_first; l; l = l->paged_next) {
++            if (!l->paged_busy) last = l;
++        }
++        if (!last) break;
++        paged_out(last);
++    }
++    buff = malloc(load->paged_size);
++    if (!buff) {
++        while (paged_first && !paged_first->paged_busy) paged_out(paged_first);
++        rb_gc();
++        buff = malloc(load->paged_size);
++        if (!buff) rb_memerror();
++    }
++    if (!paged_file || fseek(paged_file, (long)load->paged_at, SEEK_SET) ||
++        fread(buff, 1, load->paged_size, paged_file) != load->paged_size) {
++        free(buff);
++        rb_raise(rb_eIOError, "the script cache can't be read");
++    }
++    mkxpz_paged_reads++;
++    load->global_buffer.buff = buff;
++    load->header = (const struct ibf_header *)buff;
++    load->paged_next = paged_first;
++    paged_first = load;
++    paged_bytes += load->paged_size;
++}
++
++
+ void
+ rb_ibf_load_iseq_complete(rb_iseq_t *iseq)
+ {
+     struct ibf_load *load = RTYPEDDATA_DATA(iseq->aux.loader.obj);
++    paged_in(load);
++    load->paged_busy++;
+     rb_iseq_t *prev_src_iseq = load->iseq;
+     ibf_offset_t offset = ibf_iseq_list(load)[iseq->aux.loader.index];
+     load->iseq = iseq;
+@@ -12750,6 +12828,7 @@
+     FL_UNSET((VALUE)iseq, ISEQ_NOT_LOADED_YET);
+     rb_iseq_init_trace(iseq);
+     load->iseq = prev_src_iseq;
++    load->paged_busy--;
+ }
+ 
+ #if USE_LAZY_LOAD
+@@ -12883,6 +12962,7 @@
+ ibf_loader_free(void *ptr)
+ {
+     struct ibf_load *load = (struct ibf_load *)ptr;
++    paged_out(load);
+     ruby_xfree(load);
+ }
+ 
+@@ -12898,6 +12978,38 @@
+     0, 0, RUBY_TYPED_WB_PROTECTED | RUBY_TYPED_FREE_IMMEDIATELY
+ };
+ 
++/* (3DS) the file for mkxpz_iseq_load_paged; stays open */
++int
++mkxpz_iseq_paged_open(const char *path)
++{
++    if (paged_file) fclose(paged_file);
++    paged_file = fopen(path, "rb");
++    return paged_file != NULL;
++}
++
++/* like RubyVM::InstructionSequence.load_from_binary, from size bytes at
++ * `at` in that file */
++VALUE rb_iseqw_new(const rb_iseq_t *iseq);
++VALUE
++mkxpz_iseq_load_paged(unsigned int at, unsigned int size)
++{
++    struct ibf_load *load;
++    const rb_iseq_t *iseq;
++    VALUE w, loader_obj = TypedData_Make_Struct(0, struct ibf_load, &ibf_load_type, load);
++    load->str = Qnil;
++    if (size < sizeof(struct ibf_header)) rb_raise(rb_eRuntimeError, "broken binary format");
++    load->paged_at = at;
++    load->paged_size = size;
++    paged_in(load);
++    load->paged_busy++;
++    ibf_load_setup_bytes(load, loader_obj, load->global_buffer.buff, size);
++    iseq = ibf_load_iseq(load, 0);
++    load->paged_busy--;
++    w = rb_iseqw_new(iseq);
++    RB_GC_GUARD(loader_obj);
++    return w;
++}
++
+ const rb_iseq_t *
+ rb_iseq_ibf_load(VALUE str)
+ {
+--- a/vm_core.h
++++ b/vm_core.h
+@@ -518,8 +518,10 @@
+     } aux;
+ };
+ 
++/* (3DS: a method of a precompiled script is unpacked when first called;
++ * boot.rb's script cache: Pokemon Essentials' code is 29 MB otherwise) */
+ #ifndef USE_LAZY_LOAD
+-#define USE_LAZY_LOAD 0
++#define USE_LAZY_LOAD 1
+ #endif
+ 
+ #if USE_LAZY_LOAD

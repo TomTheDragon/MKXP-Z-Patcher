@@ -3,6 +3,7 @@
 #include "engine.h"
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 #include <math.h>
 
 VALUE cViewport, cSprite, cPlane;
@@ -238,18 +239,42 @@ static bool element_alive(const Element *e)
 	return RB_SPECIAL_CONST_P(e->self) || !rb_objspace_garbage_object_p(e->self);
 }
 
+/* the picture's elements, without the hidden sprites (Pokemon Essentials
+ * keeps hundreds): gathered once, then each viewport takes its own */
+static Element **drawn;
+static int ndrawn;
+static void gather(void)
+{
+	static int cap;
+	ndrawn = 0;
+	for (Element *e = elements; e; e = e->next) {
+		if ((e->shown && !*e->shown) || !element_alive(e))
+			continue;
+		if (ndrawn == cap) {
+			Element **bigger = realloc(drawn, sizeof *drawn * (size_t) (cap + 256));
+			if (!bigger)
+				return;
+			drawn = bigger;
+			cap += 256;
+		}
+		drawn[ndrawn++] = e;
+	}
+}
+
 static Element **collect(VALUE viewport, int *n)
 {
 	int count = 0;
-	for (Element *e = elements; e; e = e->next)
-		if (e->viewport == viewport && element_alive(e))
-			count++;
+	for (int i = 0; i < ndrawn; i++)
+		count += drawn[i]->viewport == viewport;
 	Element **list = malloc(sizeof *list * (count ? count : 1));
-	int i = 0;
-	for (Element *e = elements; e; e = e->next)
-		if (e->viewport == viewport && element_alive(e) && i < count)
-			list[i++] = e;
-	count = i;
+	if (!list) {
+		*n = 0;
+		return NULL;
+	}
+	count = 0;
+	for (int i = 0; i < ndrawn; i++)
+		if (drawn[i]->viewport == viewport)
+			list[count++] = drawn[i];
 	qsort(list, count, sizeof *list, by_z);
 	*n = count;
 	return list;
@@ -505,6 +530,7 @@ static VALUE sprite_init(int argc, VALUE *argv, VALUE self)
 	s->el.bounds = sprite_bounds;
 	s->el.opaque = sprite_opaque;
 	s->el.sort_y = &s->y;
+	s->el.shown = &s->visible;
 	element_register(&s->el, self, vp);
 	return self;
 }
@@ -574,6 +600,8 @@ static VALUE sprite_set_wide(VALUE self, VALUE v) { sprite_get(self)->el.wide = 
 static VALUE sprite_set_bitmap(VALUE self, VALUE b)
 {
 	Sprite *s = sprite_get(self);
+	if (s->bitmap == b)
+		return b; /* (the same one: src_rect stays, as in MKXP-Z) */
 	s->bitmap = b;
 	Bitmap *bm = bitmap_get_maybe(b);
 	if (bm)
@@ -756,6 +784,7 @@ static int depth_of(const Element *e, int inherited)
 void scene_draw(Canvas *c)
 {
 	int n;
+	gather();
 	Element **list = collect(Qnil, &n);
 	/* elements marked mkxpz_wide (message boxes) may use the sides */
 	Canvas wc = *c;
@@ -1483,7 +1512,326 @@ static VALUE fast_install_event_update(VALUE self, VALUE klass)
 	return Qtrue;
 }
 
+/* --- Pokemon Essentials (v21+): its TilemapRenderer keeps a sprite per tile
+ * and layer (about 660) and looks at each one every frame in Ruby (72% of
+ * the script time on a map). The same loop here; only tiles that changed
+ * call its Ruby methods (boot.rb mkxpz_fast_setup_essentials). */
+static ID iv_t_need, iv_t_id, iv_t_animated, iv_t_reflect, iv_t_bridge, iv_t_priority, id_refresh_tile, id_refresh_frame, id_set_bitmap;
+static unsigned char ess_seen[128 * 128];
+
+/* a map's tiles: [map, Table, tiles, viewport, TileSprite, start_x, end_x,
+ * start_y, end_y, tile_x, tile_y (of the screen's corner), pixel offset x,
+ * y, tile width, height (shown), source tile height, flags (1 all, 2
+ * autotile frames, 4 moved, 8 moved vertically), bridge > 0] */
+static VALUE ess_tiles(int argc, VALUE *argv, VALUE self)
+{
+	rb_check_arity(argc, 18, 18);
+	VALUE map = argv[0], tiles = argv[2];
+	Table *t = table_get(argv[1]);
+	int n[13];
+	for (int k = 0; k < 13; k++)
+		n[k] = NUM2INT(argv[5 + k]);
+	int sx = n[0], ex = n[1], sy = n[2], ey = n[3], mx = n[4], my = n[5], px = n[6], py = n[7];
+	int tw = n[8], th = n[9], src_h = n[10], flags = n[11];
+	bool over = n[12] != 0;
+	Check_Type(tiles, T_ARRAY);
+	for (int i = sx; i <= ex && i < 128; i++) {
+		VALUE col = rb_ary_entry(tiles, i);
+		Check_Type(col, T_ARRAY);
+		for (int j = sy; j <= ey && j < 128; j++) {
+			VALUE coord = rb_ary_entry(col, j);
+			Check_Type(coord, T_ARRAY);
+			int tx = mx + i, ty = my + j;
+			int layers = RARRAY_LEN(coord) > t->zs ? (int) RARRAY_LEN(coord) : t->zs;
+			for (int l = 0; l < layers; l++) {
+				VALUE tile = rb_ary_entry(coord, l);
+				if (NIL_P(tile)) {
+					tile = rb_class_new_instance(1, &argv[3], argv[4]);
+					rb_ary_store(coord, l, tile);
+				}
+				int id = tx >= 0 && ty >= 0 && tx < t->xs && ty < t->ys && l < t->zs
+				         ? t->data[tx + t->xs * (ty + t->ys * l)] : 0;
+				IvSet set;
+				mkxpz_ivars(tile, &set);
+				if ((flags & 1) || RTEST(IVS(&set, iv_t_need)) || IVS(&set, iv_t_id) != INT2FIX(id)) {
+					VALUE a[6] = { tile, INT2FIX(i), INT2FIX(j), map, INT2FIX(l), INT2FIX(id) };
+					rb_funcallv(self, id_refresh_tile, 6, a);
+					continue;
+				}
+				if ((flags & 2) && RTEST(IVS(&set, iv_t_animated))) {
+					rb_funcall(self, id_refresh_frame, 2, tile, INT2FIX(id));
+					mkxpz_ivars(tile, &set);
+				}
+				if (!(flags & 12))
+					continue;
+				Sprite *s = sprite_get(tile);
+				if (flags & 4) {
+					s->x = i * tw - px;
+					s->y = j * th - py;
+				}
+				if (flags & 8) {
+					VALUE prio = IVS(&set, iv_t_priority);
+					int p = FIXNUM_P(prio) ? FIX2INT(prio) : 0;
+					s->el.z = RTEST(IVS(&set, iv_t_reflect)) ? -2000 : over && RTEST(IVS(&set, iv_t_bridge)) ? 0
+					          : p == 0 ? 0 : (j + p + 1) * src_h + 1;
+				}
+			}
+			ess_seen[i * 128 + j] = 1;
+		}
+	}
+	return Qnil;
+}
+
+/* the tiles no map covered: emptied (once: again only after they were used) */
+static VALUE ess_clear(VALUE self, VALUE tiles)
+{
+	Check_Type(tiles, T_ARRAY);
+	for (long i = 0; i < RARRAY_LEN(tiles); i++) {
+		VALUE col = rb_ary_entry(tiles, i);
+		Check_Type(col, T_ARRAY);
+		for (long j = 0; j < RARRAY_LEN(col); j++) {
+			if (i < 128 && j < 128 && ess_seen[i * 128 + j]) {
+				ess_seen[i * 128 + j] = 0;
+				continue;
+			}
+			VALUE coord = rb_ary_entry(col, j);
+			Check_Type(coord, T_ARRAY);
+			for (long l = 0; l < RARRAY_LEN(coord); l++) {
+				VALUE tile = rb_ary_entry(coord, l);
+				IvSet set;
+				mkxpz_ivars(tile, &set);
+				Sprite *s = sprite_get(tile);
+				if (!s->visible && NIL_P(s->bitmap) && IVS(&set, iv_t_id) == INT2FIX(0) && RTEST(IVS(&set, iv_t_need)))
+					continue;
+				VALUE a[6] = { rb_str_new_cstr(""), INT2FIX(0), Qfalse, Qfalse, INT2FIX(0), Qnil };
+				rb_funcallv(tile, id_set_bitmap, 6, a);
+				rb_ivar_set(tile, iv_t_reflect, Qfalse);
+				rb_ivar_set(tile, iv_t_bridge, Qfalse);
+			}
+		}
+	}
+	return Qnil;
+}
+
+static VALUE fast_install_essentials(VALUE self, VALUE klass)
+{
+	(void) self;
+	rb_define_method(klass, "mkxpz_tiles", ess_tiles, -1);
+	rb_define_method(klass, "mkxpz_tiles_clear", ess_clear, 1);
+	return Qtrue;
+}
+
 /* (boot.rb, once it checked the scripts) */
+/* --- the same for RPG Maker XP (RGSS1): Sprite_Character#update with
+ * RPG::Sprite#update (module_rpg1.rb), Game_Character's screen_x /
+ * screen_y / screen_z / bush_depth and Game_Map#bush?. Each of those four
+ * the game replaced (e.g. Middens' 8-direction movement: screen_x/y) is
+ * called in Ruby, the rest is done here. An effect, an animation, a new
+ * graphic or an odd value: the whole Ruby update (mkxpz_slow_update).
+ * Middens has 247 events on a map, each one's sprite updated every frame;
+ * the bush check alone read the map's tiles three layers deep for each. */
+enum { XP_SPRITE = 1, XP_CHR_ATTRS = 1, XP_CHR_SX = 2, XP_CHR_SY = 4, XP_CHR_SZ = 8, XP_CHR_BUSH = 16,
+       XP_MAP_DISPLAY = 1, XP_MAP_PRIO = 2, XP_MAP_BUSH = 4 };
+static ID id_xp_flags, id_bush_q, id_bush_depth, iv_character_hue, iv_always_on_top, iv_map_id, iv_data, iv_priorities,
+	iv_w_dur, iv_a_dur, iv_e_dur, iv_c_dur, iv_d_dur, iv_ani, iv_loop_ani, iv_blink, iv_ani_sprites,
+	iv_loop_ani_sprites, cv_rpg_animations;
+static VALUE cRpgSprite;
+static struct { VALUE klass; int kind, flags; } xp_cache[48];
+static int xp_n;
+
+/* mkxpz_fast_xp_flags (boot.rb): which of a class's methods are the
+ * standard ones; asked once per class */
+static int xp_flags(VALUE klass, int kind)
+{
+	static const char *const kinds[] = { "sprite", "character", "map" };
+	if (FL_TEST(klass, FL_SINGLETON))
+		return 0;
+	for (int i = 0; i < xp_n; i++)
+		if (xp_cache[i].klass == klass && xp_cache[i].kind == kind)
+			return xp_cache[i].flags;
+	VALUE v = rb_funcall(Qnil, id_xp_flags, 2, klass, ID2SYM(rb_intern(kinds[kind])));
+	int f = FIXNUM_P(v) ? (int) FIX2LONG(v) : 0;
+	if (xp_n < (int) (sizeof xp_cache / sizeof *xp_cache)) {
+		rb_gc_register_mark_object(klass);
+		xp_cache[xp_n].klass = klass;
+		xp_cache[xp_n].kind = kind;
+		xp_cache[xp_n++].flags = f;
+	}
+	return f;
+}
+
+/* an RPG::Sprite effect counter that's off (Ruby: "> 0" is false) */
+static bool xp_idle(VALUE v) { return FIXNUM_P(v) && FIX2LONG(v) <= 0; }
+
+/* a number Ruby returned, as an int; false: something else */
+static bool xp_num(VALUE v, int lo, int hi, int *out)
+{
+	Num n;
+	if (!num_of(v, &n))
+		return false;
+	*out = num_int(n, lo, hi);
+	return true;
+}
+
+/* Game_Map#bush? (standard, with Game_Map#data): 1 yes, 0 no, -1 values
+ * it doesn't handle (Ruby asks) */
+static int xp_bush(VALUE gm, long x, long y)
+{
+	VALUE mid = IV(gm, iv_map_id), map = IV(gm, iv_map), pass = IV(gm, iv_passages);
+	if (!FIXNUM_P(mid))
+		return -1;
+	if (FIX2LONG(mid) == 0)
+		return 0;
+	if (!RB_TYPE_P(map, T_OBJECT) || CLASS_OF(pass) != cTable)
+		return -1;
+	VALUE data = IV(map, iv_data);
+	if (CLASS_OF(data) != cTable)
+		return -1;
+	Table *t = table_get(data), *p = table_get(pass);
+	for (int i = 2; i >= 0; i--) {
+		if (x < 0 || y < 0 || x >= t->xs || y >= t->ys || i >= t->zs)
+			return 0; /* (data[x, y, i] nil) */
+		int tile = t->data[x + t->xs * (y + t->ys * i)];
+		if (tile < 0 || tile >= p->xs * p->ys * p->zs)
+			return -1; /* (@passages[tile] nil: Ruby raises) */
+		if (p->data[tile] & 0x40)
+			return 1;
+	}
+	return 0;
+}
+
+static VALUE rpg_animations_cv;
+static int rpg_animations_frame = -1;
+
+static VALUE fast_update_xp(VALUE self)
+{
+	VALUE chr = IV(self, iv_character);
+	VALUE gm = mkxpz_gvar(id_game_map);
+	int fs = xp_flags(CLASS_OF(self), 0), fc = xp_flags(CLASS_OF(chr), 1), fm = xp_flags(CLASS_OF(gm), 2);
+	if (!(fs & XP_SPRITE) || !(fc & XP_CHR_ATTRS))
+		return rb_funcall(self, id_slow_update, 0);
+	/* RPG::Sprite#update: nothing but Sprite#update while no effect runs */
+	if (!xp_idle(IV(self, iv_w_dur)) || !xp_idle(IV(self, iv_a_dur)) || !xp_idle(IV(self, iv_e_dur)) ||
+	    !xp_idle(IV(self, iv_c_dur)) || !xp_idle(IV(self, iv_d_dur)) || !NIL_P(IV(self, iv_ani)) ||
+	    !NIL_P(IV(self, iv_loop_ani)) || RTEST(IV(self, iv_blink)) || !NIL_P(IV(self, iv_ani_sprites)) ||
+	    !NIL_P(IV(self, iv_loop_ani_sprites)))
+		return rb_funcall(self, id_slow_update, 0);
+	/* a new graphic or an animation to start: Ruby */
+	VALUE tid = IV(self, iv_tile_id), ctid = IV(chr, iv_tile_id), aid = IV(chr, iv_animation_id);
+	if (!FIXNUM_P(tid) || !rb_equal(tid, ctid) || !rb_equal(IV(self, iv_character_name), IV(chr, iv_character_name)) ||
+	    !rb_equal(IV(self, iv_character_hue), IV(chr, iv_character_hue)) || !FIXNUM_P(aid) || FIX2LONG(aid) != 0)
+		return rb_funcall(self, id_slow_update, 0);
+	long tile = FIX2LONG(tid);
+	VALUE cw = IV(self, iv_cw), ch = IV(self, iv_ch);
+	VALUE pat = IV(chr, iv_pattern), dir = IV(chr, iv_direction);
+	if (tile == 0 && (!FIXNUM_P(cw) || !FIXNUM_P(ch) || !FIXNUM_P(pat) || !FIXNUM_P(dir)))
+		return rb_funcall(self, id_slow_update, 0);
+	/* everything first, then the sprite (so falling back changes nothing) */
+	VALUE rx = IV(chr, iv_real_x), ry = IV(chr, iv_real_y), dx = IV(gm, iv_display_x), dy = IV(gm, iv_display_y);
+	VALUE jc = IV(chr, iv_jump_count), jp = IV(chr, iv_jump_peak);
+	bool disp = (fm & XP_MAP_DISPLAY) && FIXNUM_P(rx) && FIXNUM_P(ry) && FIXNUM_P(dx) && FIXNUM_P(dy);
+	long long sx_base = disp ? floor_div(FIX2LONG(rx) - FIX2LONG(dx) + 3, 4) : 0;
+	long long sy_base = disp ? floor_div(FIX2LONG(ry) - FIX2LONG(dy) + 3, 4) + 32 : 0;
+	bool top = RTEST(IV(chr, iv_always_on_top));
+	int x, y, z, bush;
+	/* screen_x */
+	if ((fc & XP_CHR_SX) && disp)
+		x = (int) CLAMP(sx_base + 16, -999999, 999999);
+	else if (!xp_num(rb_funcall(chr, id_screen_x, 0), -999999, 999999, &x))
+		return rb_funcall(self, id_slow_update, 0);
+	/* screen_y */
+	if ((fc & XP_CHR_SY) && disp && FIXNUM_P(jc) && FIXNUM_P(jp)) {
+		long long c = FIX2LONG(jc), p = FIX2LONG(jp), n = c >= p ? c - p : p - c;
+		y = (int) CLAMP(sy_base - floor_div(p * p - n * n, 2), -999999, 999999);
+	} else if (!xp_num(rb_funcall(chr, id_screen_y, 0), -999999, 999999, &y)) {
+		return rb_funcall(self, id_slow_update, 0);
+	}
+	/* screen_z(@ch) */
+	bool zdone = false;
+	if ((fc & XP_CHR_SZ) && disp) {
+		long ctile = FIXNUM_P(ctid) ? FIX2LONG(ctid) : -1;
+		if (top) {
+			z = 999;
+			zdone = true;
+		} else if (ctile > 0 && (fm & XP_MAP_PRIO)) {
+			VALUE pr = IV(gm, iv_priorities);
+			if (CLASS_OF(pr) == cTable) {
+				Table *t = table_get(pr);
+				if (ctile < (long) t->xs * t->ys * t->zs) {
+					z = (int) (sy_base + (long long) t->data[ctile] * 32);
+					zdone = true;
+				}
+			}
+		} else if (ctile == 0 && FIXNUM_P(ch)) {
+			z = (int) (sy_base + (FIX2LONG(ch) > 32 ? 31 : 0));
+			zdone = true;
+		}
+	}
+	if (!zdone && !xp_num(rb_funcall(chr, id_screen_z, 1, ch), INT_MIN, INT_MAX, &z))
+		return rb_funcall(self, id_slow_update, 0);
+	/* bush_depth */
+	bool bdone = false;
+	if (fc & XP_CHR_BUSH) {
+		VALUE cx = IV(chr, iv_x), cy = IV(chr, iv_y);
+		if (!FIXNUM_P(ctid) || !FIXNUM_P(jc)) {
+		} else if (FIX2LONG(ctid) > 0 || top || FIX2LONG(jc) != 0) {
+			bush = 0;
+			bdone = true;
+		} else if (FIXNUM_P(cx) && FIXNUM_P(cy)) {
+			int b = (fm & XP_MAP_BUSH) ? xp_bush(gm, FIX2LONG(cx), FIX2LONG(cy)) : -1;
+			if (b < 0)
+				b = RTEST(rb_funcall(gm, id_bush_q, 2, cx, cy));
+			bush = b ? 12 : 0;
+			bdone = true;
+		}
+	}
+	if (!bdone && !xp_num(rb_funcall(chr, id_bush_depth, 0), 0, 999999, &bush))
+		return rb_funcall(self, id_slow_update, 0);
+	VALUE op = IV(chr, iv_opacity), bl = IV(chr, iv_blend_type);
+	if (!FIXNUM_P(op) || !FIXNUM_P(bl))
+		return rb_funcall(self, id_slow_update, 0);
+
+	/* RPG::Sprite#update: Sprite#update, @@_animations.clear */
+	sprite_update(self);
+	if (rpg_animations_frame != (int) graphics_frame()) {
+		rpg_animations_cv = rb_cvar_get(cRpgSprite, cv_rpg_animations);
+		rpg_animations_frame = (int) graphics_frame();
+	}
+	if (RB_TYPE_P(rpg_animations_cv, T_ARRAY)) {
+		if (RARRAY_LEN(rpg_animations_cv))
+			rb_ary_clear(rpg_animations_cv);
+	} else {
+		rb_funcall(rpg_animations_cv, id_clear, 0);
+	}
+	Sprite *s = sprite_get(self);
+	s->visible = !RTEST(IV(chr, iv_transparent));
+	if (tile == 0) {
+		long w = FIX2LONG(cw), h = FIX2LONG(ch);
+		Rect *r = rect_get(s->src_rect);
+		r->x = (int) (FIX2LONG(pat) * w);
+		r->y = (int) (floor_div(FIX2LONG(dir) - 2, 2) * h);
+		r->w = (int) w;
+		r->h = (int) h;
+	}
+	s->x = x;
+	s->y = y;
+	s->el.z = z;
+	s->opacity = CLAMP((int) FIX2LONG(op), 0, 255);
+	s->blend_type = CLAMP((int) FIX2LONG(bl), 0, 2);
+	s->bush_depth = bush;
+	return Qnil;
+}
+
+static VALUE fast_install_xp(VALUE self, VALUE klass, VALUE rpg_sprite)
+{
+	(void) self;
+	cRpgSprite = rpg_sprite;
+	rb_gc_register_mark_object(cRpgSprite);
+	rb_gc_register_address(&rpg_animations_cv);
+	rb_define_method(klass, "update", fast_update_xp, 0);
+	return Qtrue;
+}
+
 static VALUE fast_install(VALUE self, VALUE klass)
 {
 	(void) self;
@@ -1525,7 +1873,22 @@ void init_fast(void)
 	I(iv_move_route_forcing, "@move_route_forcing"); I(iv_move_type, "@move_type");
 	I(iv_move_frequency, "@move_frequency"); I(iv_trigger, "@trigger"); I(iv_interpreter, "@interpreter");
 #undef I
+	iv_t_need = rb_intern("@need_refresh"); iv_t_id = rb_intern("@tile_id"); iv_t_animated = rb_intern("@animated");
+	iv_t_reflect = rb_intern("@shows_reflection"); iv_t_bridge = rb_intern("@bridge"); iv_t_priority = rb_intern("@priority");
+	id_refresh_tile = rb_intern("refresh_tile"); id_refresh_frame = rb_intern("refresh_tile_frame");
+	id_set_bitmap = rb_intern("set_bitmap");
+	rb_define_global_function("mkxpz_fast_install_essentials", fast_install_essentials, 1);
 	rb_define_global_function("mkxpz_fast_install", fast_install, 1);
+	rb_define_global_function("mkxpz_fast_install_xp", fast_install_xp, 2);
+	id_xp_flags = rb_intern("mkxpz_fast_xp_flags"); id_bush_q = rb_intern("bush?"); id_bush_depth = rb_intern("bush_depth");
+	iv_character_hue = rb_intern("@character_hue"); iv_always_on_top = rb_intern("@always_on_top");
+	iv_map_id = rb_intern("@map_id"); iv_data = rb_intern("@data"); iv_priorities = rb_intern("@priorities");
+	iv_w_dur = rb_intern("@_whiten_duration"); iv_a_dur = rb_intern("@_appear_duration");
+	iv_e_dur = rb_intern("@_escape_duration"); iv_c_dur = rb_intern("@_collapse_duration");
+	iv_d_dur = rb_intern("@_damage_duration"); iv_ani = rb_intern("@_animation");
+	iv_loop_ani = rb_intern("@_loop_animation"); iv_blink = rb_intern("@_blink");
+	iv_ani_sprites = rb_intern("@_animation_sprites"); iv_loop_ani_sprites = rb_intern("@_loop_animation_sprites");
+	cv_rpg_animations = rb_intern("@@_animations");
 	rb_define_global_function("mkxpz_fast_install_vx", fast_install_vx, 2);
 	rb_define_global_function("mkxpz_fast_event_move_vx", fast_event_move_vx, 1);
 	iv_walk_anime = rb_intern("@walk_anime"); id_update_bush_depth = rb_intern("update_bush_depth");
